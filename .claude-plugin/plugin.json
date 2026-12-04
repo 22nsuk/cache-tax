@@ -1,6 +1,6 @@
 {
   "name": "cache-tax",
-  "version": "2.4.2",
+  "version": "2.4.3",
   "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+.",
   "author": {
     "name": "Karan Bansal",
@@ -29,7 +29,7 @@
     "autoWarm": {
       "type": "string",
       "title": "Auto keepwarm",
-      "description": "on: after you pay a cold cache write, keepwarm arms itself for three hours (the default). off: keepwarm only runs when you arm it with /keepwarm. smart: after every turn with a context of 50k tokens or more, keepwarm arms itself before anything is paid, for as many pings as cost less than the rewrite they avoid (the Ping floor budget, or break-even with Ping floor 0), and asks once per conversation, at its first window, whether to keep it.",
+      "description": "on: after you pay a cold cache write, keepwarm arms itself for three hours (the default). off: keepwarm only runs when you arm it with /keepwarm. smart: after every turn with a context of 50k tokens or more, keepwarm arms itself before anything is paid, for as many pings as cost less than the rewrite they avoid (the Ping floor budget, or break-even with Ping floor 0), sizes that window again after every turn (shorter after a compaction or a dearer ping, closed under 50k), and asks once per conversation, at its first window, whether to keep it.",
       "default": "on",
       "options": [
         "on",
