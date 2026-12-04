@@ -19,8 +19,13 @@ export type CacheTaxStatus = {
   always: boolean
   /** The always window in ms (six hours unless /keepwarm always <window> set another), or null while always is off. */
   alwaysMs: number | null
-  /** The "Auto keepwarm" option: whether a paid cold write arms keepwarm by itself. */
+  /** The "Auto keepwarm" option: whether keepwarm arms by itself, after a paid cold write (`on`) or before one (`smart`). */
   autoWarm: boolean
+  /**
+   * The "Auto keepwarm" option by name: `on` arms after a paid cold write, `off` only by /keepwarm, `smart` after every
+   * turn that reaches the cache, for as many pings as cost less than the rewrite they avoid.
+   */
+  autoWarmMode: 'on' | 'off' | 'smart'
   /** What a cold send does: `refuse` asks first (refuse once where nobody can answer), `warn` shows the price and sends. */
   guard: 'refuse' | 'warn'
   /** Under `refuse`, the dollar floor below which a cold send goes through with its price shown; null for none. */
