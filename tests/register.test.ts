@@ -4915,7 +4915,7 @@ describe('smart Auto keepwarm', () => {
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
     expect(w.forks.length).toBe(0)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nsmart       paused in this session \(\/keepwarm off or Don't keep warm\)/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nsmart       paused in this session by \/keepwarm off;/)
     await $.command.run(run('keepwarm', '1h'))
     await $.turn.complete(turn())
     expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
@@ -4951,160 +4951,76 @@ describe('smart Auto keepwarm', () => {
   })
 })
 
-describe('smart keepwarm asks at its first window', () => {
+describe('smart keepwarm says so at its first window', () => {
   const smart = { options: { autoWarm: 'smart' } }
   const warms = (n: number): ForkAnswer[] => Array.from({ length: n }, () => warm)
-  const offLine = 'smart keepwarm is off in this session, so breaks are not kept warm. /keepwarm turns it back on.'
-  const said = (logs: string[]) => logs.filter(line => line === offLine)
-  // The question is not awaited by the turn; status reads let it run until the condition holds or 50 reads pass.
-  const settle = async ($: Engine, done: () => boolean) => {
-    for (let n = 0; n < 50 && !done(); n++) await $.command.run(run('keepwarm', 'status'))
-  }
-  // A dialog that holds its answer until the test gives it, as a person away from the keyboard would.
-  function held(on: On) {
-    const asked: string[] = []
-    const opened = latch()
-    let give: (label: string | null) => void = () => {}
-    const answer = new Promise<string | null>(resolve => { give = resolve })
-    on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
-      const q = e.questions[0]!
-      asked.push(q.question)
-      opened.open()
-      const label = await answer
-      if (label === null) return { deny: 'dismissed' }
-      return { result: { questions: e.questions, answers: { [q.question]: label } } }
+  const notice = "smart keepwarm is on: this conversation's 200,502 tokens now cost more to re-write after a break ($4.01) than to keep warm (about $0.05 a ping), " +
+    'so up to 39 pings (32h55m) a break keep it warm, within $2.01. /keepwarm off stops it in this session.'
+  const told = (logs: string[]) => logs.filter(line => line.startsWith('smart keepwarm is on:'))
+  // A dialog nobody answers, as a person away from the keyboard: anything that opened one would hold the session here.
+  function unanswered(on: On) {
+    const opened: string[] = []
+    on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
+      opened.push(e.questions[0]!.question)
+      return new Promise<never>(() => {})
     })
-    return { asked, opened: opened.wait, give }
+    return opened
   }
 
-  test('asks once, at the turn where the rewrite first outgrows the pings', smart, async ($, on) => {
+  test('says it once, at the turn where the rewrite first outgrows the pings', smart, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const live = { tokens: 20000 }
     const w = world(on, warms(6), { live })
-    const asked = answering(on, 'Keep warm')
     await $.session.start(session)
     await $.turn.complete(turn())
-    await settle($, () => asked.length > 0)
-    expect(asked).toEqual([])
+    expect(told(w.logs)).toEqual([])
     live.tokens = 200502
     await $.turn.complete(turn())
-    await settle($, () => asked.length > 0)
-    expect(asked).toEqual([{
-      question: "cache-tax: this conversation's 200,502 tokens now cost more to re-write after a break ($4.01) than to keep warm (about $0.05 a ping). " +
-        'Smart keepwarm is on: up to 39 pings (32h55m) a break, within $2.01. Keep the cache warm?',
-      options: ['Keep warm', "Don't keep warm"],
-    }])
+    expect(told(w.logs)).toEqual([notice])
     await $.turn.complete(turn())
-    await settle($, () => asked.length > 1)
     await clock.advance(100 * MIN)
-    expect(asked.length).toBe(1)
+    expect(told(w.logs).length).toBe(1)
     expect(w.forks.length).toBe(2)
-    expect(said(w.logs)).toEqual([])
   })
 
-  test("Don't keep warm stops warming and pauses smart until an arming /keepwarm", smart, async ($, on) => {
+  test('opens no dialog, so the next prompt goes straight through and warming goes on', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, warms(3))
+    const opened = unanswered(on)
+    await $.session.start({ ...session, isInteractive: false })
+    await $.turn.complete(turn())
+    expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+    await $.turn.complete(turn())
+    expect(w.entered).toEqual(['next'])
+    expect(opened).toEqual([])
+    expect(told(w.logs)).toEqual([notice])
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  test('/keepwarm off after it stops warming, and re-arming does not say it again', smart, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, warms(3))
-    const asked = answering(on, "Don't keep warm")
     await $.session.start(session)
     await $.turn.complete(turn())
-    await settle($, () => said(w.logs).length > 0)
-    expect(said(w.logs).length).toBe(1)
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\nsmart       paused in this session/)
+    expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off; smart keepwarm waits for your next /keepwarm in this session')
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
     expect(w.forks.length).toBe(0)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nsmart       paused in this session/)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nsmart       paused in this session by /keepwarm off; the next arming /keepwarm resumes it')
     await $.command.run(run('keepwarm', '1h'))
     await $.turn.complete(turn())
     expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
-    expect(asked.length).toBe(1)
+    expect(told(w.logs).length).toBe(1)
   })
 
-  test('an unanswered question keeps warming through the break it is about', smart, async ($, on) => {
-    const clock = mock.clock(on, { now: START })
-    const w = world(on, warms(3))
-    const dialog = held(on)
-    await $.session.start(session)
-    await $.turn.complete(turn())
-    await dialog.opened
-    await clock.advance(150 * MIN)
-    expect(w.forks.length).toBe(3)
-    dialog.give(null)
-    await settle($, () => said(w.logs).length > 0)
-    expect(said(w.logs)).toEqual([])
-    expect(w.status.at(-1)).toMatch(/^keepwarm 30h25m left/)
-  })
-
-  for (const competing of ['/keepwarm 2h', '/keepwarm off', '/clear'] as const) {
-    test(`Don't keep warm given after ${competing} is dropped`, smart, async ($, on) => {
-      mock.clock(on, { now: START })
-      const w = world(on, warms(3))
-      const dialog = held(on)
-      await $.session.start(session)
-      await $.turn.complete(turn())
-      await dialog.opened
-      if (competing === '/clear') await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
-      else await $.command.run(run('keepwarm', competing.slice('/keepwarm '.length)))
-      dialog.give("Don't keep warm")
-      await settle($, () => said(w.logs).length > 0)
-      expect(said(w.logs)).toEqual([])
-      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(competing === '/keepwarm 2h' ? /^keepwarm 2h00m left/ : /^keepwarm is off\nsmart /)
-    })
-  }
-
-  test('a turn that finishes while the question is open renews without asking again', smart, async ($, on) => {
-    const clock = mock.clock(on, { now: START })
-    const w = world(on, warms(3))
-    const dialog = held(on)
-    await $.session.start(session)
-    await $.turn.complete(turn())
-    await dialog.opened
-    await clock.advance(10 * MIN)
-    await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
-    expect(dialog.asked.length).toBe(1)
-    dialog.give('Keep warm')
-    await settle($, () => said(w.logs).length > 0)
-    expect(said(w.logs)).toEqual([])
-  })
-
-  test('/clear asks the next conversation again at its own crossing', smart, async ($, on) => {
+  test('/clear tells the next conversation again at its own crossing', smart, async ($, on) => {
     mock.clock(on, { now: START })
-    world(on, warms(3))
-    const asked = answering(on, 'Keep warm')
+    const w = world(on, warms(3))
     await $.session.start(session)
     await $.turn.complete(turn())
-    await settle($, () => asked.length > 0)
     await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
     await $.classic.SessionStart({ session_id: 'S2', source: 'clear' })
     await $.turn.complete(turn())
-    await settle($, () => asked.length > 1)
-    expect(asked.length).toBe(2)
-  })
-
-  // The Desktop Code tab runs Claude Code as a non-interactive SDK host that can still show the dialog, as the guard's question shows.
-  test('a non-interactive host, such as the Desktop Code tab, is asked as well', smart, async ($, on) => {
-    mock.clock(on, { now: START })
-    const w = world(on, warms(3))
-    const asked = answering(on, "Don't keep warm")
-    await $.session.start({ ...session, surface: 'desktop', isInteractive: false })
-    await $.turn.complete(turn())
-    await settle($, () => said(w.logs).length > 0)
-    expect(asked.length).toBe(1)
-    expect(said(w.logs).length).toBe(1)
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
-  })
-
-  test('a run where no one can answer keeps warming', smart, async ($, on) => {
-    mock.clock(on, { now: START })
-    const w = world(on, warms(3))
-    const asked = answering(on, null)
-    await $.session.start({ ...session, isInteractive: false })
-    await $.turn.complete(turn())
-    await settle($, () => asked.length > 0)
-    expect(asked.length).toBe(1)
-    expect(said(w.logs)).toEqual([])
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(told(w.logs).length).toBe(2)
   })
 })

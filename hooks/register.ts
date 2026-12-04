@@ -27,8 +27,6 @@ const KEY_ALWAYS = 'always'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
-const WARM_YES_LABEL = 'Keep warm'
-const WARM_NO_LABEL = "Don't keep warm"
 
 // Prompts no person sent, so nobody could send them again after a refusal. Every
 // other origin, including sdk, unclassified and the owner's own Slack or channel
@@ -144,10 +142,10 @@ export type State = {
   endingSid: string
   /** The model already named in the no-price notice, so it is said once per model. */
   unpricedTold: string
-  /** /keepwarm off or Don't keep warm under smart keepwarm: no turn arms a window until the next arming /keepwarm, in this process. */
+  /** /keepwarm off under smart keepwarm: no turn arms a window until the next arming /keepwarm, in this process. */
   smartPaused: boolean
-  /** Smart keepwarm asked this conversation whether to keep the cache warm; asked once, at the first window it opens. */
-  smartAsked: boolean
+  /** Smart keepwarm told this conversation that it keeps the cache warm; told once, at the first window it opens. */
+  smartTold: boolean
   /** The deadline smart keepwarm last set. While the open window still ends there it is smart's own, and each turn re-sizes it. */
   smartDeadline: number
 }
@@ -322,8 +320,8 @@ export function resetForClear(s: State) {
   s.idleGen++
   s.skipping = false
   s.skipSaid = false
-  // The next conversation reaches its own crossing and is asked about it.
-  s.smartAsked = false
+  // The next conversation reaches its own crossing and is told about it.
+  s.smartTold = false
   outdate(s)
   disarm(s)
 }
@@ -801,30 +799,21 @@ export function smartWindowMs(s: State): number {
 }
 
 /**
- * At the first turn where smart keepwarm finds a break cheaper to keep warm than to re-write, it asks once per conversation
- * whether to keep the cache warm, on any host, interactive or not. The window is armed before the question: it can sit
- * unanswered through the very break it is about, so silence, a dismissal or a host with no one to ask keeps warming, and only
- * Don't keep warm stops it. The turn does not wait for the answer; one that arrives after a newer /keepwarm, a conversation
- * change or always is dropped.
+ * The line smart keepwarm logs once per conversation, at the first turn where a break costs less to keep warm than to re-write.
+ * A line and not a question: a dialog holds the session until it is answered, and the only thing an answer could do, stop
+ * warming, is what /keepwarm off already does.
  */
-async function askSmart($: EngineInterface, s: State, windowMs: number) {
-  const sid = s.sid
-  const command = s.commandGen
+function smartNotice(s: State, windowMs: number): string {
   const pings = Math.round((windowMs - PING_AFTER_MS / 2) / PING_AFTER_MS)
-  const question = `cache-tax: this conversation's ${s.ctx.toLocaleString('en-US')} tokens now cost more to re-write after a break ` +
-    `(${fmtUsd(coldUsd(s))}) than to keep warm (about ${fmtUsd(nextPingUsd(s) ?? warmUsd(s))} a ping). Smart keepwarm is on: up to ` +
-    `${pings} ping${pings === 1 ? '' : 's'} (${fmtDuration(windowMs)}) a break, within ${fmtUsd(idleBudgetUsd(s))}. Keep the cache warm?`
-  const answer = await ask($, question, [WARM_YES_LABEL, WARM_NO_LABEL])
-  if (answer !== WARM_NO_LABEL || s.sid !== sid || s.commandGen !== command || s.always) return
-  // Before any await, so a turn finishing meanwhile does not open the window again.
-  s.smartPaused = true
-  await stop($, s, null)
-  $.ui.log("smart keepwarm is off in this session, so breaks are not kept warm. /keepwarm turns it back on.")
+  return `smart keepwarm is on: this conversation's ${s.ctx.toLocaleString('en-US')} tokens now cost more to re-write after a break ` +
+    `(${fmtUsd(coldUsd(s))}) than to keep warm (about ${fmtUsd(nextPingUsd(s) ?? warmUsd(s))} a ping), so up to ` +
+    `${pings} ping${pings === 1 ? '' : 's'} (${fmtDuration(windowMs)}) a break keep it warm, within ${fmtUsd(idleBudgetUsd(s))}. ` +
+    '/keepwarm off stops it in this session.'
 }
 
 /** The card's line for smart keepwarm: what the next turn will arm, and why. */
 function smartText(s: State): string {
-  if (s.smartPaused) return "paused in this session (/keepwarm off or Don't keep warm); the next arming /keepwarm resumes it"
+  if (s.smartPaused) return 'paused in this session by /keepwarm off; the next arming /keepwarm resumes it'
   if (s.always) return 'always is on, so its window governs'
   if (s.ctx < BIG_TOKENS) return `waits for a context of ${BIG_TOKENS.toLocaleString('en-US')} tokens; below that a rewrite costs little`
   const window = smartWindowMs(s)
@@ -952,7 +941,7 @@ export function freshState(): State {
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
-    smartPaused: false, smartAsked: false, smartDeadline: 0,
+    smartPaused: false, smartTold: false, smartDeadline: 0,
   }
 }
 
@@ -1436,13 +1425,11 @@ export const register: Register = (on, options) => {
       if (windowMs > 0 && (owned || windowMs > s.deadline - now)) {
         await startWindow($, s, windowMs, PING_AFTER_MS, offs, s.alwaysGen, sid, true)
         if (s.sid !== sid) return r
-        // The first window smart opens in a conversation is the turn the rewrite outgrew the pings: ask, once, without
-        // holding the turn. No window open means an off or a newer command won the race, and that already decided. A
-        // non-interactive host is asked too, as the guard asks it: the Desktop Code tab runs as one and shows the dialog,
-        // and where no one can answer, the null answer keeps warming.
-        if (!s.smartAsked && smartOn(s) && s.deadline > now) {
-          s.smartAsked = true
-          void askSmart($, s, windowMs)
+        // The first window smart opens in a conversation is the turn the rewrite outgrew the pings: say so, once, on any
+        // host. No window open means an off or a newer command won the race, and that already decided.
+        if (!s.smartTold && smartOn(s) && s.deadline > now) {
+          s.smartTold = true
+          $.ui.log(smartNotice(s, windowMs))
         }
       } else if (!windowMs && owned) {
         // Checked and closed with no await between, so the window closed is smart's own.
