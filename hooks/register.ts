@@ -148,6 +148,8 @@ export type State = {
   smartPaused: boolean
   /** Smart keepwarm asked this conversation whether to keep the cache warm; asked once, at the first window it opens. */
   smartAsked: boolean
+  /** The deadline smart keepwarm last set. While the open window still ends there it is smart's own, and each turn re-sizes it. */
+  smartDeadline: number
 }
 
 /** Rewrites of the preceding turn's context before compaction, priced per request, and the largest one. */
@@ -580,8 +582,8 @@ async function reseat($: EngineInterface, s: State) {
   if (id === s.endingSid) return
   const now = await seat($, s, id)
   if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
-  // A window carried over, or armed while the conversation was ending, is written under this id.
-  else if (s.deadline) await startWindow($, s, s.deadline - now, s.every)
+  // A window carried over, or armed while the conversation was ending, is written under this id, still smart's if it was.
+  else if (s.deadline) await startWindow($, s, s.deadline - now, s.every, s.offs, s.alwaysGen, s.sid, s.deadline === s.smartDeadline)
   else updateStatus($, s, now)
 }
 
@@ -754,8 +756,8 @@ function afterRetries(n: number): string {
 function holdMs(s: State, now: number): number {
   if (s.always) return s.alwaysMs
   if (autoWarm === 'on') return AUTO_WARM_MS
-  // Smart renews from the turn that pays, keeping a longer window already open.
-  if (smartOn(s)) return Math.max(smartWindowMs(s), s.deadline - now, 0)
+  // Smart re-sizes its own window from the turn that pays, and keeps a longer window armed by hand.
+  if (smartOn(s)) return Math.max(smartWindowMs(s), smartOwns(s, now) ? 0 : s.deadline - now, 0)
   // With Auto keepwarm off, only a window armed by hand holds the cache, until its own deadline.
   return Math.max(0, s.deadline - now)
 }
@@ -777,6 +779,11 @@ function smartOn(s: State): boolean {
   return autoWarm === 'smart' && !s.smartPaused && !s.always
 }
 
+/** Whether the open window is the one smart keepwarm set, so a turn may shorten or close it; a window armed any other way only grows. */
+function smartOwns(s: State, now: number): boolean {
+  return s.deadline > now && s.deadline === s.smartDeadline
+}
+
 /**
  * Smart keepwarm's window after a turn: the pings this break's budget pays for, each priced at the cheapest warm receipt
  * repriced for today's context, or before any receipt at the cache read alone (a lower bound, so the window is an upper
@@ -795,9 +802,10 @@ export function smartWindowMs(s: State): number {
 
 /**
  * At the first turn where smart keepwarm finds a break cheaper to keep warm than to re-write, it asks once per conversation
- * whether to keep the cache warm. The window is armed before the question: it can sit unanswered through the very break it
- * is about, so silence, a dismissal or a host with no one to ask keeps warming, and only Don't keep warm stops it. The turn
- * does not wait for the answer; one that arrives after a newer /keepwarm, a conversation change or always is dropped.
+ * whether to keep the cache warm, on any host, interactive or not. The window is armed before the question: it can sit
+ * unanswered through the very break it is about, so silence, a dismissal or a host with no one to ask keeps warming, and only
+ * Don't keep warm stops it. The turn does not wait for the answer; one that arrives after a newer /keepwarm, a conversation
+ * change or always is dropped.
  */
 async function askSmart($: EngineInterface, s: State, windowMs: number) {
   const sid = s.sid
@@ -826,6 +834,17 @@ function smartText(s: State): string {
   return `after each turn, up to ${pings} ping${pings === 1 ? '' : 's'} (${fmtDuration(window)}) while this break's spend stays under ${fmtUsd(budget)}, against a ${fmtUsd(coldUsd(s))} rewrite`
 }
 
+/** The smart keepwarm lines /keepwarm and /cache-tax show: what the next turn arms, whose window is open, and this break's ping spend. */
+function smartLines(s: State, now: number): string[] {
+  if (autoWarm !== 'smart') return []
+  const lines = [`smart       ${smartText(s)}`]
+  if (!smartOn(s) || s.deadline <= now) return lines
+  lines.push(`window      ${smartOwns(s, now) ? "smart keepwarm's, sized again after each turn" : "armed by hand; a turn hands it to smart keepwarm once smart's is longer"}`)
+  const budget = idleBudgetUsd(s)
+  if (budget != null) lines.push(`this break  ${fmtUsd(s.idleSpentUsd)} of ${fmtUsd(budget)} spent on pings`)
+  return lines
+}
+
 /** Divides a rewrite into the idle-break budget; 0 disables the comparison. */
 let pingFloor = DEFAULT_PING_FLOOR
 
@@ -835,9 +854,9 @@ export const pingFloorFrom = (options: Record<string, unknown> | undefined): num
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_PING_FLOOR
 }
 
-/** Whether a paid cold write leaves keepwarm holding the cache: always on, the Auto keepwarm option, or a window armed by hand. */
+/** Whether a paid cold write leaves keepwarm holding the cache: always on, the Auto keepwarm option, smart, or a window armed by hand. */
 function holds(s: State, now: number): boolean {
-  return autoWarm === 'on' || s.always || s.deadline > now || (smartOn(s) && smartWindowMs(s) > 0)
+  return holdMs(s, now) > 0
 }
 
 /** What the guard says about keepwarm after a paid cold write; `then` is the wording of the refusal. */
@@ -871,8 +890,8 @@ function armedText(s: State, now: number, windowMs: number): string {
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
 // before deciding to open a window passes the count it read first. An always renewal also passes the always
-// generation it read, so a /keepwarm always meanwhile wins the same way.
-async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid) {
+// generation it read, so a /keepwarm always meanwhile wins the same way. `bySmart` marks the window as smart keepwarm's own.
+async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid, bySmart = false) {
   if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return
   const windowGen = ++s.windowGen
   const now = await $.clock.now()
@@ -880,6 +899,7 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
   const deadline = now + windowMs
   s.every = every
   s.deadline = deadline
+  s.smartDeadline = bySmart ? deadline : 0
   s.stopped = null
   // Unseated, between a conversation's end and the host reporting the next, the window has no id to be written under; the seat writes it.
   if (!s.sid) return arm($, s)
@@ -906,7 +926,7 @@ function card(s: State, now: number): string {
     : smartOn(s) ? 'off until the next turn, which arms what smart keepwarm finds cheaper than a rewrite'
     : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
-  if (autoWarm === 'smart') lines.push(`smart       ${smartText(s)}`)
+  lines.push(...smartLines(s, now))
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   lines.push(`guard       ${s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
@@ -932,7 +952,7 @@ export function freshState(): State {
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
-    smartPaused: false, smartAsked: false,
+    smartPaused: false, smartAsked: false, smartDeadline: 0,
   }
 }
 
@@ -1121,6 +1141,8 @@ export const register: Register = (on, options) => {
     // Off pauses smart keepwarm in this process, set before any await so a turn finishing meanwhile cannot re-arm;
     // any arming command hands the turns back to it.
     if (mode !== 'status') s.smartPaused = mode === 'off'
+    // Under smart, the reply also says what the next turn arms, whose window is open and this break's spend.
+    const withSmart = (text: string) => ({ text: [text, ...smartLines(s, now)].join('\n') })
     if (words[0] === 'off') {
       const wasAlways = s.always
       await stop($, s, null, true)
@@ -1139,18 +1161,18 @@ export const register: Register = (on, options) => {
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
       const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (spendLimited() && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
+      return withSmart(`keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (spendLimited() && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : ''))
     }
     if (!words.length) {
       await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
-      return { text: armedText(s, now, DEFAULT_WINDOW_MS) }
+      return withSmart(armedText(s, now, DEFAULT_WINDOW_MS))
     }
     if (words[0] !== 'status') {
       await startWindow($, s, window, every)
       const rolls = s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      return withSmart(armedText(s, now, window) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : ''))
     }
-    return { text: statusText(s, now) ?? 'keepwarm is off' }
+    return withSmart(statusText(s, now) ?? 'keepwarm is off')
   })
 
   on('command.run', { command: 'cache-tax' }, async ($, e) => {
@@ -1405,19 +1427,28 @@ export const register: Register = (on, options) => {
       } else if (s.coldWritePending && write === 0) $.ui.log(noRewriteText(s, now))
     }
     // Smart keepwarm: before any cold write is paid, every turn that reached the cache keeps it warm for as many pings as
-    // cost less than the rewrite they avoid, priced at the context this turn left. A longer window already open stays, and
-    // an off at any point in this turn wins, as it does over always.
+    // cost less than the rewrite they avoid, priced at the context this turn left. Each turn sizes smart's own window again,
+    // so a compaction, a dearer ping receipt or another model shortens it, and a context under the floor closes it. A window
+    // armed by hand stays until smart's is longer, and an off at any point in this turn wins, as it does over always.
     if (u && smartOn(s) && s.offs === offs) {
       const windowMs = smartWindowMs(s)
-      if (windowMs > s.deadline - now) {
-        await startWindow($, s, windowMs, PING_AFTER_MS, offs, s.alwaysGen, sid)
+      const owned = smartOwns(s, now)
+      if (windowMs > 0 && (owned || windowMs > s.deadline - now)) {
+        await startWindow($, s, windowMs, PING_AFTER_MS, offs, s.alwaysGen, sid, true)
         if (s.sid !== sid) return r
         // The first window smart opens in a conversation is the turn the rewrite outgrew the pings: ask, once, without
-        // holding the turn. No window open means an off or a newer command won the race, and that already decided.
-        if (!s.smartAsked && !headless && smartOn(s) && s.deadline > now) {
+        // holding the turn. No window open means an off or a newer command won the race, and that already decided. A
+        // non-interactive host is asked too, as the guard asks it: the Desktop Code tab runs as one and shows the dialog,
+        // and where no one can answer, the null answer keeps warming.
+        if (!s.smartAsked && smartOn(s) && s.deadline > now) {
           s.smartAsked = true
           void askSmart($, s, windowMs)
         }
+      } else if (!windowMs && owned) {
+        // Checked and closed with no await between, so the window closed is smart's own.
+        await stop($, s, null)
+        if (s.sid !== sid) return r
+        $.ui.log(`smart keepwarm closed its window after this turn: ${smartText(s)}.`)
       }
     }
     s.coldWritePending = false

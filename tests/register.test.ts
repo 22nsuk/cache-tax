@@ -4807,10 +4807,89 @@ describe('smart Auto keepwarm', () => {
     expect(skipped(w.logs).length).toBe(1)
     expect(skipped(w.logs)[0]).toMatch(/reaching the rewrite \(\$4\.01\) divided by 2\./)
     await clock.advance(80 * MIN)
+    // The $1.05 receipt leaves room for one ping under the budget, so the next turn sizes smart's window to one period and a half.
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked.at(-1)?.question).toMatch(/after Send anyway, keepwarm is armed for up to 29h55m\. .*Pings may stop sooner at the idle spending limit/)
+    expect(asked.at(-1)?.question).toMatch(/after Send anyway, keepwarm is armed for up to 1h15m\. .*Pings may stop sooner at the idle spending limit/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
-    expect(w.logs.at(-1)).toBe('cold write of 201k tokens paid ($4.01). Smart keepwarm holds the cache for up to 29h55m, while pings cost less than paying this again; /keepwarm off to stop.')
+    expect(w.logs.at(-1)).toBe('cold write of 201k tokens paid ($4.01). Smart keepwarm holds the cache for up to 1h15m, while pings cost less than paying this again; /keepwarm off to stop.')
+    expect(w.status.at(-1)).toMatch(/^keepwarm 1h15m left/)
+  })
+
+  test('each turn sizes its own window again: a dearer receipt shortens it', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [dear, dear])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    await clock.advance(60 * MIN)
+    expect(w.forks.length).toBe(1)
+    // The first $1.05 receipt leaves one ping under the $2.01 budget: one period and half of another, not the 31h55m left.
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 1h15m left · ping in 50m/)
+  })
+
+  test('a context that falls under 50k tokens closes its own window and says why', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200502 }
+    const w = world(on, warms(3), { live })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    live.tokens = 30000
+    await $.turn.complete(turn())
+    expect(w.logs).toContain('smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.')
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\nsmart       waits for a context of 50,000 tokens/)
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a window armed by hand stays when the context falls under 50k tokens', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const live = { tokens: 200502 }
+    const w = world(on, [], { live })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '48h'))
+    live.tokens = 30000
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 2d 0h left/)
+    expect(w.logs.filter(line => /closed its window/.test(line))).toEqual([])
+  })
+
+  test("a window carried through an in-process resume stays smart's own", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const live = { tokens: 200502 }
+    const w = world(on, warms(3), { sid: () => sid, live })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    live.tokens = 30000
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 0, context_tokens: 30000 })
+    await $.turn.complete(turn())
+    expect(w.logs).toContain('smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.')
+  })
+
+  test('/keepwarm status and an arming /keepwarm say what smart keepwarm does', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, warms(3))
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nsmart       waits for a context of 50,000 tokens; below that a rewrite costs little')
+    await $.turn.complete(turn())
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm 32h55m left · ping in 50m\n' +
+      "smart       after each turn, up to 39 pings (32h55m) while this break's spend stays under $2.01, against a $4.01 rewrite\n" +
+      "window      smart keepwarm's, sized again after each turn\n" +
+      'this break  $0.00 of $2.01 spent on pings')
+    expect((await $.command.run(run('keepwarm', '1h'))).text).toMatch(/\nwindow      armed by hand; a turn hands it to smart keepwarm once smart's is longer\n/)
+    expect((await $.command.run(run('keepwarm', 'always'))).text).toMatch(/\nsmart       always is on, so its window governs$/)
+  })
+
+  test('without smart, /keepwarm status says nothing about it', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
   })
 
   test('with Ping floor 0, pings stop at break-even instead of running on', { options: { autoWarm: 'smart', pingFloor: 0 } }, async ($, on) => {
@@ -4931,7 +5010,7 @@ describe('smart keepwarm asks at its first window', () => {
     await $.turn.complete(turn())
     await settle($, () => said(w.logs).length > 0)
     expect(said(w.logs).length).toBe(1)
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\nsmart       paused in this session/)
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
     expect(w.forks.length).toBe(0)
@@ -4970,7 +5049,7 @@ describe('smart keepwarm asks at its first window', () => {
       dialog.give("Don't keep warm")
       await settle($, () => said(w.logs).length > 0)
       expect(said(w.logs)).toEqual([])
-      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(competing === '/keepwarm 2h' ? /^keepwarm 2h00m left/ : /^keepwarm is off$/)
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(competing === '/keepwarm 2h' ? /^keepwarm 2h00m left/ : /^keepwarm is off\nsmart /)
     })
   }
 
@@ -5004,14 +5083,28 @@ describe('smart keepwarm asks at its first window', () => {
     expect(asked.length).toBe(2)
   })
 
-  test('a headless run, where no one could answer, warms without asking', smart, async ($, on) => {
+  // The Desktop Code tab runs Claude Code as a non-interactive SDK host that can still show the dialog, as the guard's question shows.
+  test('a non-interactive host, such as the Desktop Code tab, is asked as well', smart, async ($, on) => {
     mock.clock(on, { now: START })
     const w = world(on, warms(3))
     const asked = answering(on, "Don't keep warm")
+    await $.session.start({ ...session, surface: 'desktop', isInteractive: false })
+    await $.turn.complete(turn())
+    await settle($, () => said(w.logs).length > 0)
+    expect(asked.length).toBe(1)
+    expect(said(w.logs).length).toBe(1)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
+  })
+
+  test('a run where no one can answer keeps warming', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, warms(3))
+    const asked = answering(on, null)
     await $.session.start({ ...session, isInteractive: false })
     await $.turn.complete(turn())
     await settle($, () => asked.length > 0)
-    expect(asked).toEqual([])
+    expect(asked.length).toBe(1)
+    expect(said(w.logs)).toEqual([])
     expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
   })
 })
