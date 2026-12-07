@@ -5033,7 +5033,7 @@ describe('smart keepwarm says so at its first window', () => {
 const OPUS = 'claude-opus-5-5'
 const opusTurn = () => turn({ usage: usage({ model: OPUS }) })
 
-describe('a cold send under a dollar floor', () => {
+describe('a cold send and the reads it waits on', () => {
   test('with a dollar floor, a model switched while the clock is read is the one priced', async ($, on) => {
     let now = START
     let holdClock = false
@@ -5064,9 +5064,211 @@ describe('a cold send under a dollar floor', () => {
     expect((await pending).drop).toMatch(/^cache-tax:/)
     expect(w.entered).toEqual([])
   })
+
+  test('with a dollar floor, a failed model lookup leaves the rewrite unpriced, so it asks and shows no price', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let failing = false
+    const w = world(on, [], { model: 'claude-haiku-5-5', modelGate: async () => { if (failing) throw new Error('lookup failed') } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse 1'))
+    const haikuTurn = () => turn({ usage: usage({ model: 'claude-haiku-5-5' }) })
+    await $.turn.complete(haikuTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('a'))).drop).toBe(undefined)
+    await $.turn.complete(haikuTurn())
+    await clock.advance(70 * MIN)
+    failing = true
+    expect((await $.prompt.submit(prompt('b'))).drop).toMatch(/not sent, nothing paid\./)
+    expect(asked.length).toBe(1)
+    expect(asked[0]?.question).toMatch(/= n\/a\./)
+    expect(asked[0]?.options[0]).toBe('Send anyway')
+    expect(w.entered).toEqual(['a'])
+  })
+
+  test('a guard command while the model is read decides the send', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, store: new Map(), modelGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard warn'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    hold = true
+    const pending = $.prompt.submit(prompt('hi'))
+    await waiting
+    await $.command.run(run('cache-tax', 'guard refuse'))
+    release()
+    expect((await pending).drop).toMatch(/^cache-tax:/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a prompt whose conversation changes while the model is read is not sent into the new one', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, sid: () => sid, modelGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard warn'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    hold = true
+    const pending = $.prompt.submit(prompt('old'))
+    await waiting
+    await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
+    sid = 'S2'
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    release()
+    expect((await pending).drop).toMatch(/conversation changed while the question was open/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a dismissal grants one resend, even when the floor would let it through anyway', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = OPUS
+    const w = world(on, [], { model: () => model })
+    const asked = answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse 1'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    model = 'claude-haiku-5-5'
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    // The resend's request fails before any response, so nothing replaces the refused response's time.
+    await $.turn.complete(turn({ reason: 'error', isAborted: false, durationMs: 1000, usage: undefined }))
+    await clock.advance(70 * MIN)
+    model = OPUS
+    expect((await $.prompt.submit(prompt('later'))).drop).toMatch(/Send it again to pay it/)
+    expect(asked.length).toBe(2)
+    expect(w.entered).toEqual(['hi'])
+  })
+
+  test('two prompts in flight cannot both pass on one refusal', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let releaseAll = () => {}
+    let holding = false
+    let held = 0
+    let bothHeld = () => {}
+    const both = new Promise<void>(resolve => { bothHeld = resolve })
+    const gateOpen = new Promise<void>(resolve => { releaseAll = resolve })
+    const w = world(on, [], { model: OPUS, store: new Map(), storeGate: async (op, key) => {
+      if (!(holding && op === 'get' && key.startsWith('acked'))) return
+      if (++held === 2) bothHeld()
+      await gateOpen
+    } })
+    answering(on, null)
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    holding = true
+    const first = $.prompt.submit(prompt('one'))
+    const second = $.prompt.submit(prompt('two'))
+    await both
+    holding = false
+    releaseAll()
+    const results = await Promise.all([first, second])
+    expect(results.filter(r => r.drop === undefined).length).toBe(1)
+    expect(w.entered.length).toBe(1)
+  })
+
+  test('a refusal read that fails guards the prompt instead of letting it through', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let failing = false
+    const w = world(on, [], { model: OPUS, store: new Map(), storeGate: async (op, key) => {
+      if (failing && op === 'get' && key.startsWith('acked')) throw new Error('store unavailable')
+    } })
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    failing = true
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax: the prompt cache went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a resend waits until its refusal is deleted, and is not sent if the conversation changed meanwhile', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
+    let armed = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, sid: () => sid, store: new Map(), storeGate: async (op, key) => {
+      if (!(armed && op === 'delete' && key.startsWith('acked'))) return
+      armed = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    answering(on, null)
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    armed = true
+    const pending = $.prompt.submit(prompt('hi'))
+    await waiting
+    expect(w.entered).toEqual([])
+    await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
+    sid = 'S2'
+    await $.session.start(session)
+    release()
+    expect((await pending).drop).toMatch(/conversation changed/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a slow usage read at the end of a turn does not move the time the cache was last used', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let slow = false
+    const w = world(on, [], { model: OPUS, usageGate: async () => {
+      if (!slow) return
+      slow = false
+      await clock.advance(40 * MIN)
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse'))
+    slow = true
+    await $.turn.complete(opusTurn())
+    await clock.advance(21 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax:/)
+    expect(w.entered).toEqual([])
+  })
 })
 
 describe('one guard setting for every pane', () => {
+  test('a mode another pane stored is used at the next cold send and shown on the card, with no restart', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { model: OPUS, store })
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    store.set('guard', 'warn')
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       warn only \(/)
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('a'))).drop).toBe(undefined)
+    await $.turn.complete(opusTurn())
+    store.set('guard', 5)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       ask first at \$5\.00 or more/)
+    store.set('guard', 'refuse')
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('b'))).drop).toMatch(/^cache-tax:/)
+    expect(w.entered).toEqual(['a'])
+  })
+
   test('a guard command here wins over a stored mode still being read for the send', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>()
