@@ -27,6 +27,8 @@ const KEY_ALWAYS = 'always'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
+/** What a model lookup that threw stands for: the model is unknown, unlike a host that answers with none. */
+const LOOKUP_FAILED = Symbol('lookup failed')
 
 // Prompts no person sent, so nobody could send them again after a refusal. Every
 // other origin, including sdk, unclassified and the owner's own Slack or channel
@@ -114,6 +116,10 @@ export type State = {
   resumedAt: number
   transcript: number
   guard: GuardMode
+  /** Bumped by every guard command, so a startup read that resolves late cannot undo a newer setting. */
+  guardGen: number
+  /** The stored refusal a resend has already used, so two prompts in flight cannot both pass on it. */
+  ackClaimed: number
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
@@ -223,6 +229,12 @@ function coldUsd(s: State): number | null {
   return price ? s.ctx * price[1] / 1e6 : null
 }
 
+function guardLine(s: State): string {
+  return s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
+    : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`
+    : 'ask first (/cache-tax guard warn to only show the price)'
+}
+
 function warmUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   return price ? s.ctx * price[0] / 1e6 : null
@@ -277,10 +289,10 @@ function sendLabel(s: State): string {
   return cold == null ? SEND_LABEL : `${SEND_LABEL} (${fmtUsd(cold)})`
 }
 
-/** Asks in the engine's own dialog, the first option first; null when it is dismissed or no one can be asked. */
-async function ask($: EngineInterface, question: string, options: string[]): Promise<string | null> {
+/** Asks in the engine's own dialog, Send anyway first; null when it is dismissed or no one can be asked. */
+async function ask($: EngineInterface, question: string, send: string): Promise<string | null> {
   try {
-    return await $.ui.ask(question, { header: 'Cache Tax', options })
+    return await $.ui.ask(question, { header: 'Cache Tax', options: [send, KEEP_LABEL] })
   } catch {
     return null
   }
@@ -918,9 +930,7 @@ function card(s: State, now: number): string {
   lines.push(...smartLines(s, now))
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
-  lines.push(`guard       ${s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
-    : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`
-    : 'ask first (/cache-tax guard warn to only show the price)'}`)
+  lines.push(`guard       ${guardLine(s)}`)
   const priced = s.misses.filter(m => m.usd != null)
   const unpriced = s.misses.length - priced.length
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)
@@ -939,7 +949,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, guardGen: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
     smartPaused: false, smartTold: false, smartDeadline: 0,
   }
@@ -953,6 +963,25 @@ export const register: Register = (on, options) => {
   let headless = false
   let explicitRefuse = false
   let guardLoaded = false
+  // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse. A record upstream's
+  // guard limits stored reads as the default guard, as it did in releases before limits.
+  const adoptGuard = (saved: unknown) => {
+    s.guard = saved === 'warn' ? 'warn' : typeof saved === 'number' && saved > 0 ? saved : 0
+    explicitRefuse = saved === 'refuse'
+  }
+  // The guard mode is one setting for every session, so a pane reads it again before it decides or shows it: another
+  // pane may have changed it since this one started. Reads are numbered as they start and the newest started wins,
+  // so one that resolves late cannot bring back an older mode. A read changes nothing when it failed, when a guard
+  // command here ran after it started, or when that command's write was still on its way at either end of the read.
+  let guardReads = 0
+  let guardTaken = 0
+  const guardRead = () => ({ seq: ++guardReads, gen: s.guardGen, writing: s.storeWrites.has(KEY_GUARD) })
+  const adoptFresh = (saved: unknown, read: { seq: number; gen: number; writing: boolean }) => {
+    if (saved === LOOKUP_FAILED || read.writing || s.storeWrites.has(KEY_GUARD) || s.guardGen !== read.gen || read.seq < guardTaken) return
+    guardTaken = read.seq
+    adoptGuard(saved)
+    guardLoaded = true
+  }
   const sendHeadless = options.headless === 'send'
   let light = false
   let noColor = false
@@ -1015,10 +1044,8 @@ export const register: Register = (on, options) => {
     await prune($, s, now)
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
-    const savedGuard = await $.store.get(KEY_GUARD)
-    // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse.
-    s.guard = savedGuard === 'warn' ? 'warn' : typeof savedGuard === 'number' && savedGuard > 0 ? savedGuard : 0
-    explicitRefuse = savedGuard === 'refuse'
+    const guardStart = guardRead()
+    adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
@@ -1170,9 +1197,10 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (words[0] === 'guard') {
       if (words[1] === 'default' && !words[2]) {
+        s.guardGen++
         s.guard = 0
         explicitRefuse = false
-        await $.store.delete(KEY_GUARD)
+        await persist($, s, KEY_GUARD)
         return { text: 'guard reset to default: ask before cold sends; Headless prompts controls non-interactive SDK sends' }
       }
       if (words[1] === 'test' && !words[2]) {
@@ -1182,14 +1210,17 @@ export const register: Register = (on, options) => {
       const floor = words[1] === 'refuse' && words[2] ? Number(words[2].replace(/^\$/, '')) : 0
       const valid = words[1] === 'warn' ? !words[2] : words[1] === 'refuse' && words.length <= 3 && (!words[2] || (floor > 0 && Number.isFinite(floor)))
       if (!valid) return { text: '/cache-tax guard takes default, warn, refuse, refuse with a dollar floor such as refuse 5, or test' }
+      s.guardGen++
       s.guard = words[1] === 'warn' ? 'warn' : floor
       explicitRefuse = words[1] === 'refuse' && floor === 0
-      await $.store.set(KEY_GUARD, s.guard || 'refuse')
+      await persist($, s, KEY_GUARD, s.guard || 'refuse')
       return { text: s.guard === 'warn' ? 'guard set to warn: a cold send goes through with its price shown'
         : s.guard ? `guard set to ask at ${fmtUsd(s.guard)} or more: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}, a cheaper one goes through with its price shown`
         : `guard set to ask: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
     }
-    return { text: card(s, now) }
+    const guardStart = guardRead()
+    adoptFresh(await Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED), guardStart)
+    return { text: card(s, await $.clock.now()) }
   })
 
   // The message that pays. Only its first character is read.
@@ -1197,6 +1228,7 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'plugin') return next(e)
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    const submitSid = s.sid
     if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
       const restored = s.restoredPingAt
@@ -1208,6 +1240,7 @@ export const register: Register = (on, options) => {
       }
     }
     const now = await $.clock.now()
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     // A prompt no person sent would be dropped by the question nobody answers, so the test waits for one a person sent.
     if (s.testOnce && !UNATTENDED.has(e.origin.kind)) {
       s.testOnce = false
@@ -1216,7 +1249,7 @@ export const register: Register = (on, options) => {
       tellUnpriced($, s)
       const sid = s.sid
       const send = sendLabel(s)
-      const answer = await ask($, `cache-tax test, as if the cache were cold: ${costText(s)} ${saveText(s, now)} Send it anyway?`, [send, KEEP_LABEL])
+      const answer = await ask($, `cache-tax test, as if the cache were cold: ${costText(s)} ${saveText(s, now)} Send it anyway?`, send)
       // The answer can take minutes, and the cache may have gone cold while the question was open. The clock is read
       // before the conversation check, so nothing awaits between that check and the send.
       const answeredAt = await $.clock.now()
@@ -1234,11 +1267,41 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
-    // The last turn's model is stale after /model, and the dollar floor decides on this price, so it is read again.
-    const model = await $.session.model()
-    if (model) s.lastModel = model
-    tellUnpriced($, s)
     const unattended = UNATTENDED.has(e.origin.kind)
+    // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
+    // A read that fails proves no refusal, so the prompt is guarded as usual.
+    const guardStart = guardRead()
+    const [acked, savedGuard] = unattended ? [undefined, LOOKUP_FAILED] : await Promise.all([
+      Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined),
+      Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED),
+    ])
+    adoptFresh(savedGuard, guardStart)
+    const at = await $.clock.now()
+    // The guard mode can change while these reads wait, by a command here or a read of the stored one, so they do not
+    // depend on it: whichever mode is in force when they return has what it decides on. The model is stale after /model
+    // and prices the rewrite, so it is read last and nothing waits between it and the decision.
+    const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
+    // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
+    // whose conversation changed during the reads gets none of it.
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
+    if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
+    // A lookup that failed leaves the model unknown for every figure below: no price, so nothing passes on one.
+    const named = typeof model === 'string' && model !== ''
+    if (named) s.lastModel = model
+    else if (model === LOOKUP_FAILED) s.lastModel = null
+    tellUnpriced($, s)
+    // A refusal grants one resend, whichever rule would also let it through, so it is used up here: claimed in memory
+    // before anything waits, so a second prompt in this process cannot use it, and deleted from the store before the
+    // send, so another process cannot either. The conversation is checked again after that wait.
+    const storedAck = typeof acked === 'number' && acked !== s.ackClaimed && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS
+    if (!unattended && (s.ackedAt === s.lastRequestAt || storedAck)) {
+      s.ackedAt = 0
+      if (typeof acked === 'number') s.ackClaimed = acked
+      await $.store.delete(ackedKey(s))
+      if (s.sid !== submitSid) return { drop: MOVED_TEXT }
+      s.coldWritePending = true
+      return next(e)
+    }
     // A model with no price row has no estimate to compare, so the floor never lets it through.
     const usd = coldUsd(s)
     const guard = s.guard
@@ -1246,25 +1309,16 @@ export const register: Register = (on, options) => {
     const under = guard !== 'warn' && usd != null && usd < guard
     if (guard === 'warn' || unattended || under || optedIn) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor` : ''
-      $.ui.log(`${guardText(s, now)} Sending anyway${why}; ${holdNote(s, now, false)}.`)
-      s.coldWritePending = true
-      return next(e)
-    }
-    // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
-    const acked = await $.store.get(ackedKey(s))
-    if (s.ackedAt === s.lastRequestAt || (typeof acked === 'number' && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS)) {
-      s.ackedAt = 0
-      await $.store.delete(ackedKey(s))
+      $.ui.log(`${guardText(s, at)} Sending anyway${why}; ${holdNote(s, at, false)}.`)
       s.coldWritePending = true
       return next(e)
     }
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
-    const sid = s.sid
     const send = sendLabel(s)
-    const answer = await ask($, `cache-tax: ${guardText(s, now)} ${saveText(s, now)} Send it anyway?`, [send, KEEP_LABEL])
+    const answer = await ask($, `cache-tax: ${guardText(s, at)} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
-    if (s.sid !== sid) return { drop: MOVED_TEXT }
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (answer === send) {
       s.coldWritePending = true
       return next(e)
@@ -1274,7 +1328,7 @@ export const register: Register = (on, options) => {
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
     const override = headless && sendHeadless && explicitRefuse && e.origin.kind === 'sdk' ? ' Headless prompts: send is overridden by guard refuse. Use /cache-tax guard default to restore the default.' : ''
-    const reason = `cache-tax: ${guardText(s, now)} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${guardText(s, at)} Send it again to pay it, and ${holdNote(s, at, true)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
