@@ -277,10 +277,10 @@ function sendLabel(s: State): string {
   return cold == null ? SEND_LABEL : `${SEND_LABEL} (${fmtUsd(cold)})`
 }
 
-/** Asks in the engine's own dialog, the first option first; null when it is dismissed or no one can be asked. */
-async function ask($: EngineInterface, question: string, options: string[]): Promise<string | null> {
+/** Asks in the engine's own dialog, Send anyway first; null when it is dismissed or no one can be asked. */
+async function ask($: EngineInterface, question: string, send: string): Promise<string | null> {
   try {
-    return await $.ui.ask(question, { header: 'Cache Tax', options })
+    return await $.ui.ask(question, { header: 'Cache Tax', options: [send, KEEP_LABEL] })
   } catch {
     return null
   }
@@ -1216,7 +1216,7 @@ export const register: Register = (on, options) => {
       tellUnpriced($, s)
       const sid = s.sid
       const send = sendLabel(s)
-      const answer = await ask($, `cache-tax test, as if the cache were cold: ${costText(s)} ${saveText(s, now)} Send it anyway?`, [send, KEEP_LABEL])
+      const answer = await ask($, `cache-tax test, as if the cache were cold: ${costText(s)} ${saveText(s, now)} Send it anyway?`, send)
       // The answer can take minutes, and the cache may have gone cold while the question was open. The clock is read
       // before the conversation check, so nothing awaits between that check and the send.
       const answeredAt = await $.clock.now()
@@ -1261,7 +1261,7 @@ export const register: Register = (on, options) => {
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const sid = s.sid
     const send = sendLabel(s)
-    const answer = await ask($, `cache-tax: ${guardText(s, now)} ${saveText(s, now)} Send it anyway?`, [send, KEEP_LABEL])
+    const answer = await ask($, `cache-tax: ${guardText(s, now)} ${saveText(s, now)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
     if (s.sid !== sid) return { drop: MOVED_TEXT }
