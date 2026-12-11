@@ -4954,6 +4954,107 @@ describe('smart Auto keepwarm', () => {
     await $.turn.complete(turn())
     expect(await read()).toMatchObject({ keepwarm: 'on', leftMs: 32 * HOUR + 55 * MIN })
   })
+
+  test("its window stores whose it is, and a window armed by hand or an off takes that off the store", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(store.get('deadline:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    await $.command.run(run('keepwarm', '48h'))
+    expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
+    expect(store.has('smart:S1')).toBe(false)
+    // Smart's 32h55m is shorter than the 48 hours armed by hand, so the window is not handed back.
+    await $.turn.complete(turn())
+    expect(store.has('smart:S1')).toBe(false)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    await $.command.run(run('keepwarm', 'off'))
+    expect([...store.keys()]).toEqual([])
+  })
+
+  test("a window restored after a restart is still smart's own, so the first turn back sizes it again", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    const w = world(on, [], { store, live: { tokens: 30000 } })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 30h00m left · waiting for the first turn\n(.*\n)?window      smart keepwarm's, sized again after each turn/)
+    expect(store.get('smart:S1')).toBe(deadline)
+    await $.turn.complete(turn())
+    expect(w.logs).toContain('smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.')
+    expect([...store.keys()]).toEqual([])
+  })
+
+  test('a restored window whose stored ownership names another deadline counts as armed by hand', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START + 30 * HOUR], ['smart:S1', START + 29 * HOUR]])
+    const w = world(on, [], { store, live: { tokens: 30000 } })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/\nwindow      armed by hand; a turn hands it to smart keepwarm once smart's is longer/)
+    expect(store.has('smart:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 30h00m left/)
+    expect(w.logs.filter(line => /closed its window/.test(line))).toEqual([])
+    expect(store.get('deadline:S1')).toBe(START + 30 * HOUR)
+  })
+
+  test('with Auto keepwarm no longer smart at the restart, the restored window counts as armed by hand and its stored ownership goes', async ($, on) => {
+    mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm 30h00m left · waiting for the first turn')
+    expect([...store.keys()]).toEqual(['deadline:S1'])
+  })
+
+  test('ownership moves to the new id with a window carried through an in-process resume', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = new Map<string, unknown>()
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect([...store.keys()].sort()).toEqual(['deadline:S1', 'smart:S1'])
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 0, context_tokens: 200502 })
+    expect([...store.keys()].sort()).toEqual(['deadline:S2', 'smart:S2'])
+    expect(store.get('smart:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('deadline:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+  })
+
+  test("this session's own ended window is cleared on start, its stored ownership with it", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START - MIN], ['smart:S1', START - MIN], ['smart:other', START + HOUR]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect([...store.keys()]).toEqual(['smart:other'])
+  })
+
+  test('a /keepwarm off while the stored ownership is still being read at start is not undone by the restore', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'smart:S1') { entered.open(); await release.wait }
+    } })
+    const starting = $.session.start(session)
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off; smart keepwarm waits for your next /keepwarm in this session')
+    release.open()
+    await starting
+    expect([...store.keys()]).toEqual([])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
 })
 
 describe('smart keepwarm says so at its first window', () => {

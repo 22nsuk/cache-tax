@@ -20,6 +20,7 @@ const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ACKED = 'acked'
 const KEY_WARM = 'warm'
+const KEY_SMART = 'smart'
 // The stored refusal names the last response, which a resumed process rebuilds from whole seconds and the running one
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
 const ACK_SLACK_MS = 60 * 1000
@@ -152,7 +153,7 @@ export type State = {
   smartPaused: boolean
   /** Smart keepwarm told this conversation that it keeps the cache warm; told once, at the first window it opens. */
   smartTold: boolean
-  /** The deadline smart keepwarm last set. While the open window still ends there it is smart's own, and each turn re-sizes it. */
+  /** The deadline smart keepwarm last set, stored beside the window so a restart restores it. While the open window still ends there it is smart's own, and each turn re-sizes it. */
   smartDeadline: number
 }
 
@@ -493,6 +494,14 @@ function forgetWarmPing($: EngineInterface, s: State, sid: string) {
   return persist($, s, `${KEY_WARM}:${sid}`).catch(() => {})
 }
 
+/**
+ * Stores whose window is open under the session's id: the deadline smart keepwarm owns, or nothing for a window armed any
+ * other way. Optional, like the warm ping: a restored window whose ownership does not name its deadline counts as armed by hand.
+ */
+function storeSmart($: EngineInterface, s: State, sid: string, deadline?: number) {
+  return persist($, s, `${KEY_SMART}:${sid}`, deadline).catch(() => {})
+}
+
 // An in-flight store operation cannot be cancelled. Queue each key in intent order and let a newer
 // mutation replace a queued one. Independent sessions and keys do not wait on each other.
 async function persist($: EngineInterface, s: State, key: string, value?: unknown) {
@@ -517,7 +526,7 @@ async function prune($: EngineInterface, s: State, now: number) {
     if (gen !== s.windowGen) return
     if (deadline === undefined || validDeadline(deadline, now)) continue
     const suffix = key.slice(KEY_DEADLINE.length)
-    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), suffix ? forgetWarmPing($, s, suffix.slice(1)) : undefined])
+    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), suffix ? storeSmart($, s, suffix.slice(1)) : undefined, suffix ? forgetWarmPing($, s, suffix.slice(1)) : undefined])
   }
 }
 
@@ -536,7 +545,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.skipSaid = false
   outdate(s)
   disarm(s)
-  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), forgetWarmPing($, s, s.sid)] : []
+  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), storeSmart($, s, s.sid), forgetWarmPing($, s, s.sid)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
   await Promise.all(deletes)
   updateStatus($, s, await $.clock.now())
@@ -561,7 +570,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
-  await Promise.all([...keys.map(key => persist($, s, key)), forgetWarmPing($, s, ending)])
+  await Promise.all([...keys.map(key => persist($, s, key)), storeSmart($, s, ending), forgetWarmPing($, s, ending)])
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
 
@@ -907,6 +916,8 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
   await Promise.all([
     persist($, s, everyKey(s), every === PING_AFTER_MS ? undefined : every),
     persist($, s, deadlineKey(s), deadline),
+    // Whose window it is goes beside it: a window armed any other way takes smart's ownership off the store.
+    storeSmart($, s, s.sid, bySmart ? deadline : undefined),
   ])
   if (s.windowGen === windowGen) await arm($, s)
 }
@@ -1044,12 +1055,19 @@ export const register: Register = (on, options) => {
     await prune($, s, now)
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
+    // Optional: a failed read leaves a restored window counting as armed by hand.
+    const savedSmart = await $.store.get(`${KEY_SMART}:${sid}`).catch(() => undefined)
     const guardStart = guardRead()
     adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
       s.deadline = validDeadline(saved, now) ? saved : 0
+      // A restored window is still smart's own when the stored ownership names this very deadline and Auto keepwarm is
+      // still smart. Anything else, a torn write or another option included, counts as armed by hand: smart may lengthen
+      // such a window and never shortens or closes it, and the ownership that no longer holds is taken off the store.
+      s.smartDeadline = autoWarm === 'smart' && s.deadline > 0 && savedSmart === s.deadline ? s.deadline : 0
+      if (savedSmart !== undefined && !s.smartDeadline) void storeSmart($, s, sid)
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
