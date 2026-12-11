@@ -17,7 +17,7 @@ A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After r
 
 ## About this fork
 
-This is [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax), a fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). It takes what it needs from upstream instead of tracking it wholesale. Upstream 2.5.1 is merged; the fork's own version is 2.5.2. This README describes the fork, so it differs from upstream's wherever the mod does.
+This is [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax), a fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). It takes what it needs from upstream instead of tracking it wholesale. Upstream 2.5.1 is merged; the fork's own version is 2.5.3. This README describes the fork, so it differs from upstream's wherever the mod does.
 
 What the fork adds:
 
