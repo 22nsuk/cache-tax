@@ -9,15 +9,63 @@
 
 Cache Tax is a Claude Code mod that refreshes your prompt cache while you step away and shows the estimated rewrite cost before a cold send. Run `/keepwarm 90m` before a break. Pings cost tokens; choose a window you expect to return within.
 
-**[Install](#install)** · [Website](https://cachetax.aidojo.si/) · [How it works](#how-it-works) · [Costs and limits](#cost-and-the-plan-limit-question) · [Commands](#commands)
+**[Install](#install)** · [About this fork](#about-this-fork) · [Website](https://cachetax.aidojo.si/) · [How it works](#how-it-works) · [Costs and limits](#cost-and-the-plan-limit-question) · [Commands](#commands)
 
 ![Real recording of cache-tax stopping a cold send with a $6.61 estimate](site/assets/refusal.gif)
 
 A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. Recorded on 2.1.1; current wording says “up to” the estimated token count. These are API-equivalent costs, not extra subscription charges.
 
+## About this fork
+
+This is [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax), a fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). It takes what it needs from upstream instead of tracking it wholesale. Upstream 2.5.1 is merged; the fork's own version is 2.5.2. This README describes the fork, so it differs from upstream's wherever the mod does.
+
+What the fork adds:
+
+- **Smart Auto keepwarm.** `smart` is a third value of the [Auto keepwarm option](#options). After every turn that reaches the cache with 50k tokens or more of context, keepwarm arms itself before any cold write is paid, for as many pings as cost less than the rewrite they avoid. Each turn sizes that window again, shorter as well as longer, and a context under 50k tokens closes it. The first window in a conversation is announced once with a transcript line, with no dialog to answer, and `/keepwarm off` pauses smart in that session. `/keepwarm status`, the arming replies and the `/cache-tax` card say what smart does next and whose window is open, and `$.cacheTax.status()` names the mode in `autoWarmMode`.
+- **Restart recovery.** Smart keepwarm's ownership of a window is stored beside it, so a window restored after a restart is sized again by the first turn back. A resume that finds its window restored and the cache cold says that the restart cut warming off, in place of the plain cold line, and the row says so until the next turn. A stored warm ping is trusted across a Claude Code update once that pair of builds has been seen to keep the request prefix; until then the guard asks as before. [How it works](#how-it-works) has the details. None of it wins back what a restart costs: a process that is not running cannot ping, and a restarted one cannot fork before its first turn.
+
+What the fork leaves out:
+
+- **Upstream's guard limits.** Upstream 2.5.1 has `/cache-tax guard limits`, which on a subscription judges a cold send by the plan windows Claude Code reports and by a dollar ceiling, with a `no-fable` form for Fable and Mythos models. The fork has none of it: the command, its line on the card, the `guardLimits` field of `$.cacheTax.status()`, its README and site text and its tests are removed, and a limits record that upstream's release stored reads as the default guard. The cold-send fixes that came in the same upstream change are kept, and tested without limits: the stored guard mode is read again before a cold send and before the card, so one setting applies in every pane; a prompt whose conversation changed during the guard's reads is not sent; a refusal's single resend is used up before the allow rules and claimed in memory; and a failed refusal read or model lookup is guarded.
+
+As of 2026-12-12, no pull request has been sent upstream from this fork.
+
+### Installing the fork
+
+The commands under [Install](#install) install upstream's release from the `karanb192/claude-code-mods` marketplace, not this fork. The fork is installed from a marketplace of your own: a local folder whose single entry points at this repository with a `github` source. In that folder, `.claude-plugin/marketplace.json`:
+
+```json
+{
+  "name": "my-marketplace",
+  "owner": { "name": "me" },
+  "plugins": [
+    {
+      "name": "cache-tax",
+      "source": { "source": "github", "repo": "22nsuk/cache-tax" }
+    }
+  ]
+}
+```
+
+`my-marketplace` and `me` are placeholders. Register the folder and install from it:
+
+```sh
+claude plugin marketplace add <folder>
+claude plugin install cache-tax@my-marketplace
+```
+
+To update, refresh the marketplace and then the plugin; the update applies after Claude Code restarts:
+
+```sh
+claude plugin marketplace update my-marketplace
+claude plugin update cache-tax@my-marketplace
+```
+
 ## Install
 
 Needs [Claude Code 2.1.287 or later](https://code.claude.com/docs/en/plugins/mods/overview#turn-mods-on-or-off), a one-hour cache and Claude Code left running. Mods are on by default. Pings cost tokens, including uncapped output.
+
+These two commands install upstream's release. For this fork, see [Installing the fork](#installing-the-fork).
 
 ```sh
 claude plugin marketplace add karanb192/claude-code-mods
