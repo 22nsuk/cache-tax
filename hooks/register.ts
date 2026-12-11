@@ -28,6 +28,7 @@ const KEY_ALWAYS = 'always'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
+const CLEAR_HINT = '/clear and paste a summary if you only need the conclusions.'
 /** What a model lookup that threw stands for: the model is unknown, unlike a host that answers with none. */
 const LOOKUP_FAILED = Symbol('lookup failed')
 
@@ -109,6 +110,10 @@ export type State = {
   lastResponseAt: number
   build: string
   restoredPingAt: number
+  /** Whether this process's start found the conversation's window still open in the store; null until session.start has looked. */
+  restored: boolean | null
+  /** A resume found that window restored and the cache cold: a restart cut warming off, and the row says so until a request moves the clock. */
+  cutOff: boolean
   lastModel: string | null
   ctx: number
   compacted: boolean
@@ -314,6 +319,9 @@ export function resetForClear(s: State) {
   s.lastRequestAt = 0
   s.lastResponseAt = 0
   s.restoredPingAt = 0
+  // The next conversation was not restored by this process's start, whatever window it carries.
+  s.restored = false
+  s.cutOff = false
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
@@ -354,8 +362,24 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   s.prefixReady = false
   s.preCompactCtx = 0
   if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
+  return `resuming cold. ${rewriteText(s, e)}. ${CLEAR_HINT}`
+}
+
+/** What the first message of a cold resume pays: the host's own estimate where it gave one. */
+function rewriteText(s: State, e: ResumeFields): string {
   const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
-  return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
+  return `The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}`
+}
+
+/**
+ * The line for a resume that finds its window restored and the cache cold: a restart cut warming off. `pingAt` is the last
+ * ping on record since the conversation's last response, 0 without one; `rewrite` is the price, where the resume gave one.
+ */
+function cutOffText(pingAt: number, responseAt: number, now: number, rewrite: string | null): string {
+  const last = pingAt ? `keepwarm's last ping went out ${fmtDuration(now - pingAt)} ago`
+    : `no keepwarm ping is on record since the last response ${fmtDuration(now - responseAt)} ago`
+  return `resuming cold: ${last} and none could be sent while Claude Code was closed, so the cache went cold. ` +
+    (rewrite ? `${rewrite}, and pings start again after it. ${CLEAR_HINT}` : 'Pings start again after your next message.')
 }
 
 /** A transcript resumed without the time of its last response: that response came after its first launch, so an hour after that launch the cache may be cold. */
@@ -389,7 +413,7 @@ function statusText(s: State, now: number): string | undefined {
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
+    : isCold(s, now) ? ` · ${s.cutOff ? 'warming was cut off by a restart' : 'cold now'}, first ping ${fmtDuration(s.every)} after the next turn`
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(idleBudgetUsd(s))} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
@@ -482,12 +506,20 @@ function validDeadline(value: unknown, now: number): value is number {
   return typeof value === 'number' && value > now && value <= now + MAX_WINDOW_MS
 }
 
+/** When the stored record's ping went out, if it followed this conversation's last real response, whatever model and build sent it; 0 otherwise. */
+function recordedPingAt(value: unknown, responseAt: number, now: number): number {
+  if (!value || typeof value !== 'object') return 0
+  const ping = value as Record<string, unknown>
+  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
+  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at <= now ? ping.at : 0
+}
+
 function matchingWarmPing(value: unknown, build: string, model: string | null, responseAt: number, now: number): number {
   if (!model || !value || typeof value !== 'object') return 0
   const ping = value as Record<string, unknown>
   if (ping.build !== build || ping.model !== model) return 0
-  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
-  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at > now - TTL_MS && ping.at <= now ? ping.at : 0
+  const at = recordedPingAt(value, responseAt, now)
+  return now - at < TTL_MS ? at : 0
 }
 
 function forgetWarmPing($: EngineInterface, s: State, sid: string) {
@@ -543,6 +575,8 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.retries = 0
   s.skipping = false
   s.skipSaid = false
+  s.restored = false
+  s.cutOff = false
   outdate(s)
   disarm(s)
   const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), storeSmart($, s, s.sid), forgetWarmPing($, s, s.sid)] : []
@@ -957,7 +991,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
+    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0, restored: null, cutOff: false,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, guardGen: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
@@ -1061,7 +1095,10 @@ export const register: Register = (on, options) => {
     adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
-    if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
+    const restoring = s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid
+    // Decided before always opens a window of its own below: only a window the last process left open was cut off by the restart.
+    s.restored = restoring && validDeadline(saved, now)
+    if (restoring) {
       s.deadline = validDeadline(saved, now) ? saved : 0
       // A restored window is still smart's own when the stored ownership names this very deadline and Auto keepwarm is
       // still smart. Anything else, a torn write or another option included, counts as armed by hand: smart may lengthen
@@ -1121,25 +1158,36 @@ export const register: Register = (on, options) => {
     const idleGen = s.idleGen
     const observedAt = await $.clock.now()
     if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
-    const line = seedFromResume(s, e, observedAt)
+    let line = seedFromResume(s, e, observedAt)
+    // Each resume decides anew whether a restart cut warming off. What session.start restored is read before anything waits.
+    s.cutOff = false
+    const restored = s.restored
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
       const responseAt = s.lastResponseAt
       const stored = await $.store.get(`${KEY_WARM}:${sid}`).catch(() => undefined)
-      if (stored) {
-        const [model, deadline] = await Promise.all([$.session.model(), $.store.get(`${KEY_DEADLINE}:${sid}`).catch(() => undefined)])
-        const now = await $.clock.now()
-        if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== responseAt || s.idleGen !== idleGen) return r
-        if (validDeadline(deadline, now) && (!e.model || e.model === model)) {
-          const at = matchingWarmPing(stored, s.build, model, responseAt, now)
-          if (at) {
-            s.lastRequestAt = at
-            s.restoredPingAt = at
-            s.waitForTurn = true
-          }
+      // The stored deadline also answers for session.start where this event came first, as it can on the CLI.
+      const [model, deadline] = stored || restored === null
+        ? await Promise.all([stored ? $.session.model() : null, $.store.get(`${KEY_DEADLINE}:${sid}`).catch(() => undefined)])
+        : [null, undefined]
+      const now = await $.clock.now()
+      if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== responseAt || s.idleGen !== idleGen) return r
+      if (stored && validDeadline(deadline, now) && (!e.model || e.model === model)) {
+        const at = matchingWarmPing(stored, s.build, model, responseAt, now)
+        if (at) {
+          s.lastRequestAt = at
+          s.restoredPingAt = at
+          s.waitForTurn = true
         }
       }
-      if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastRequestAt !== (s.restoredPingAt || responseAt)) return r
+      // A window the last process left open, and a cache cold by the real response's clock: no ping could go out while
+      // Claude Code was closed. A ping on record inside the hour was sent for another model or build, so it is no restart
+      // that leaves this resume cold, and the plain line stands.
+      const pingAt = recordedPingAt(stored, responseAt, now)
+      if ((restored ?? validDeadline(deadline, now)) && !s.restoredPingAt && isCold(s, now) && !(pingAt && now - pingAt < TTL_MS)) {
+        s.cutOff = true
+        line = cutOffText(pingAt, responseAt, now, line && rewriteText(s, e))
+      }
     }
     if (line && !s.restoredPingAt) $.ui.log(line)
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
@@ -1371,6 +1419,9 @@ export const register: Register = (on, options) => {
         gen = s.gen
       }
       s.lastRequestAt = now
+      // A request moves the cache clock: what a restart cut off is behind it.
+      s.restored = false
+      s.cutOff = false
     }
     const previous = s.ctx
     const r = yield* next(e)
@@ -1418,7 +1469,11 @@ export const register: Register = (on, options) => {
     if (s.sid !== sid) return r
     // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
     // A turn aborted before it sent anything touched no cache, so it leaves the clock alone.
-    if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) s.lastRequestAt = now
+    if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) {
+      s.lastRequestAt = now
+      s.restored = false
+      s.cutOff = false
+    }
     if (e.usage || (!e.isAborted && e.reason !== 'error')) s.lastResponseAt = now
     const compacted = s.compacted
     const prevContext = compacted ? s.preCompactCtx : s.ctx

@@ -248,6 +248,205 @@ function latch() {
   return { wait, open }
 }
 
+// The window is still in the store, but Claude Code was closed for longer than the cache lives: nothing could ping.
+describe('a restart that cut warming off', () => {
+  const AWAY = 4 * HOUR + 27 * MIN
+  const record = { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build' }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: AWAY / 1000, context_tokens: 200000, prompt_cache_likely_expired: true }
+  const price = 'The first message re-writes 200,000 tokens, about $4.00'
+  const hint = '/clear and paste a summary if you only need the conclusions.'
+  const closed = 'and none could be sent while Claude Code was closed, so the cache went cold.'
+  const pinged = `resuming cold: keepwarm's last ping went out 3h37m ago ${closed} ${price}, and pings start again after it. ${hint}`
+  const unpinged = `resuming cold: no keepwarm ping is on record since the last response 4h27m ago ${closed} ${price}, and pings start again after it. ${hint}`
+  const plain = `resuming cold. ${price}. ${hint}`
+  const cutRow = 'keepwarm 1h33m left · warming was cut off by a restart, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00'
+  const restoredStore = (ping?: unknown) => new Map<string, unknown>([['deadline:S1', START + 6 * HOUR], ...(ping ? [['warm:S1', ping] as const] : [])])
+
+  for (const [name, ping] of [
+    ['this build', record],
+    ['the build before an update', { ...record, build: '1.2.2@older-build' }],
+  ] as const) {
+    test(`a resume into a restored window says when the last ping of ${name} went out, in place of the plain line`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: restoredStore(ping) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([pinged])
+      expect(w.status.at(-1)).toBe(cutRow)
+      const card = (await $.command.run(run('cache-tax', ''))).text
+      expect(card).toMatch(/state       COLD, last request 4h27m ago/)
+      expect(card).toMatch(/keepwarm    on, 1h33m left · warming was cut off by a restart, first ping 50m after the next turn/)
+      // The note explains the loss and removes none of it: the guard still asks, and nothing is forked before a turn.
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 3h27m ago/)
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(0)
+      expect(w.logs.filter(l => /nothing to fork/.test(l))).toEqual([])
+    })
+  }
+
+  for (const [name, ping] of [
+    ['no ping on record', undefined],
+    ['only the ping of an earlier turn on record', { ...record, at: START - 70 * MIN, responseAt: START - 2 * HOUR }],
+    ['a record with no response time', { at: record.at }],
+  ] as const) {
+    test(`with ${name}, the line says none went out since the last response`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: restoredStore(ping) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([unpinged])
+      expect(w.status.at(-1)).toBe(cutRow)
+    })
+  }
+
+  test('a context under the guard size gets the line without a price', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore() })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, context_tokens: 20000 })
+    expect(w.logs).toEqual([`resuming cold: no keepwarm ping is on record since the last response 4h27m ago ${closed} Pings start again after your next message.`])
+    expect(w.status.at(-1)).toMatch(/· warming was cut off by a restart, first ping 50m after the next turn/)
+  })
+
+  test('the classic resume ahead of session.start finds the window in the store, and the row says so once it is restored', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([pinged])
+    await $.session.start(session)
+    expect(w.status.at(-1)).toBe(cutRow)
+    expect(w.logs.length).toBe(1)
+  })
+
+  test('the row above the prompt carries the note beside the cold state', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    world(on, [], { store: restoredStore(record) })
+    await $.session.start({ ...session, surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+    await $.classic.SessionStart(resume)
+    expect((await ui.find({ type: 'Text', text: /^(warm|cold|unknown|stopped)$/ }))?.text).toBe('cold')
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toMatch(/cold · keepwarm 1h33m left · warming was cut off by a restart, first ping 50m after the next turn/)
+  })
+
+  for (const [name, entries] of [
+    ['no window in the store', []],
+    ['a window that ended while Claude Code was closed', [['deadline:S1', START + 2 * HOUR]]],
+    ['always on and the old window ended', [['always', true], ['deadline:S1', START + 2 * HOUR]]],
+  ] as const) {
+    test(`with ${name}, nothing was cut off and the plain line stands`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: new Map<string, unknown>(entries) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([plain])
+      expect(w.status.filter(text => /cut off/.test(text ?? ''))).toEqual([])
+    })
+  }
+
+  test('a ping on record inside the hour for another model is no restart cut-off', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const w = world(on, [], { store: restoredStore({ ...record, model: 'claude-fable-5-1[1m]' }) })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 62 * 60 })
+    expect(w.logs).toEqual([plain])
+    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+  })
+
+  test('a restart inside the hour keeps the nothing-to-fork line, and the cold row after it is the plain one', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 40 * MIN })
+    const w = world(on, [{ isAnswered: false, reason: 'nothing-to-fork' }], { store: restoredStore() })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 40 * 60, prompt_cache_likely_expired: false })
+    expect(w.logs).toEqual([])
+    await clock.advance(10 * MIN)
+    expect(w.logs.length).toBe(1)
+    expect(w.logs[0]).toMatch(/nothing to fork yet/)
+    await clock.advance(HOUR)
+    expect(w.logs.length).toBe(1)
+    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+  })
+
+  for (const stepped of [true, false]) {
+    test(`the first turn back ${stepped ? 'clears the note at its request' : 'on a host that raises no step clears the note at its end'}, and the next cold stretch is plain cold`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + AWAY })
+      const w = world(on, [{ isAnswered: false, reason: 'nothing-to-fork' }], { store: restoredStore(record) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.status.at(-1)).toBe(cutRow)
+      if (stepped) for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+      await $.turn.complete(turn({ turnId: 'back' }))
+      expect(w.status.at(-1)).toMatch(/left · ping in 50m · /)
+      // No ping lands, so an hour on the cache is cold again, this time with Claude Code open all along.
+      await clock.advance(61 * MIN)
+      expect(w.forks.length).toBe(1)
+      expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    })
+  }
+
+  test('/keepwarm off drops the note, and a window armed afterwards is plain cold', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.status.at(-1)).toBe(cutRow)
+    await $.command.run(run('keepwarm', 'off'))
+    expect(w.status.at(-1)).toBe(undefined)
+    await $.command.run(run('keepwarm', '3h'))
+    expect(w.status.at(-1)).toBe('keepwarm 3h00m left · cold now, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00')
+  })
+
+  test('an in-process resume afterwards starts from the plain line, whatever window it carries', async ($, on) => {
+    const clock = mock.clock(on, { now: START + AWAY })
+    let sid = 'S1'
+    const w = world(on, [], { store: restoredStore(record), sid: () => sid })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([pinged])
+    await clock.advance(10 * MIN)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ ...resume, session_id: 'S2', seconds_since_last_response: 7200 })
+    expect(w.logs).toEqual([pinged, plain])
+    expect(w.status.at(-1)).toBe('keepwarm 1h23m left · cold now, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00')
+  })
+
+  test('/clear and an in-process resume reset what the restart left', () => {
+    const s = freshState()
+    expect(s.restored).toBe(null)
+    s.restored = true
+    s.cutOff = true
+    resetForClear(s)
+    expect(s.restored).toBe(false)
+    expect(s.cutOff).toBe(false)
+  })
+
+  for (const event of ['off', 'clear'] as const) {
+    test(`${event === 'off' ? 'a /keepwarm off' : 'a /clear'} while the resume is still reading the store leaves no line and no note`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const entered = latch(), release = latch()
+      const w = world(on, [], { store: restoredStore(record), storeGate: async (op, key) => {
+        if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const resuming = $.classic.SessionStart(resume)
+      await entered.wait
+      if (event === 'off') await $.command.run(run('keepwarm', 'off'))
+      else await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      release.open()
+      await resuming
+      expect(w.logs).toEqual([])
+      if (event === 'clear') {
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+        return
+      }
+      // The clock the resume seeded stays: the guard still asks, and a window armed now is cold, not cut off.
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 3h27m ago/)
+      await $.command.run(run('keepwarm', '3h'))
+      expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    })
+  }
+})
+
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
     mock.clock(on, { now: START })
