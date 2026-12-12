@@ -5432,6 +5432,45 @@ describe('display option', () => {
   })
 })
 
+describe('a pause stored under smart, while Auto keepwarm is set to something else', () => {
+  // A /keepwarm off under smart stored this pause; the option was then changed. The option is fixed for each test, so the
+  // first two tests run on this one store, in order, as two processes would.
+  const handed = new Map<string, unknown>([['paused:S1', true]])
+
+  test('an arming /keepwarm under Auto keepwarm on takes the stored pause off', { options: { autoWarm: 'on' } }, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { store: handed })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1h'))
+    expect(handed.has('paused:S1')).toBe(false)
+  })
+
+  test('back under smart, a restart that resumes the conversation arms smart again', { options: { autoWarm: 'smart' } }, async ($, on) => {
+    mock.clock(on, { now: START + 2 * HOUR })
+    const w = world(on, [warm], { store: handed })
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  for (const autoWarm of ['on', 'off'] as const) {
+    test(`under Auto keepwarm ${autoWarm}, an arming /keepwarm takes a stored pause off and /keepwarm off stores none`, { options: { autoWarm } }, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['paused:S1', true]])
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(store.get('paused:S1')).toBe(true)
+      await $.command.run(run('keepwarm', 'always'))
+      expect(store.has('paused:S1')).toBe(false)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(store.has('paused:S1')).toBe(false)
+    })
+  }
+})
+
 describe('smart Auto keepwarm', () => {
   // 200,502 tokens on Fable 5.1: a $4.01 rewrite and a $0.05 read. The default Ping floor of 2 makes a $2.01 budget, 40
   // reads, so 39 pings stay under it: a window of 39 periods and half of one more, 32h55m.

@@ -1384,10 +1384,12 @@ export const register: Register = (on, options) => {
     if (command !== s.commandGen && mode !== 'status') return { text: 'keepwarm was superseded by a newer command or conversation' }
     // Off pauses smart keepwarm in this process, set before any await so a turn finishing meanwhile cannot re-arm;
     // any arming command hands the turns back to it. Stored under the conversation's id, so a restart that resumes it
-    // keeps the pause; nothing waits on that write, and a later command's write lands after it.
+    // keeps the pause; nothing waits on that write, and a later command's write lands after it. Only smart stores a
+    // pause, but an arming command takes one off under any Auto keepwarm, so a pause left from smart does not come back
+    // with the option.
     if (mode !== 'status') {
       s.smartPaused = mode === 'off'
-      if (s.sid && autoWarm === 'smart') void storePause($, s, s.sid, s.smartPaused)
+      if (s.sid && (autoWarm === 'smart' || !s.smartPaused)) void storePause($, s, s.sid, s.smartPaused)
     }
     // Under smart, the reply also says what the next turn arms, whose window is open and this break's spend.
     const withSmart = (text: string) => ({ text: [text, ...smartLines(s, now)].join('\n') })
