@@ -410,6 +410,16 @@ describe('a restart that cut warming off', () => {
     expect(w.status.at(-1)).toBe('keepwarm 1h23m left · cold now, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00')
   })
 
+  test('a classic resume that arrives after the first request back finds nothing restored', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.session.start(session)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([plain])
+    expect(w.status.filter(text => /cut off/.test(text ?? ''))).toEqual([])
+  })
+
   test('/clear and an in-process resume reset what the restart left', () => {
     const s = freshState()
     expect(s.restored).toBe(null)
@@ -618,6 +628,31 @@ describe('a warm ping across a Claude Code update', () => {
     await $.classic.SessionStart(resume)
     await back($, kept)
     expect(store.get('carried')).toEqual([...older.slice(1), [OLDER, THIS]])
+  })
+
+  test('a host that calls the cache expired inside the hour keeps its own line, not the one about another build', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const w = world(on, [], { store: stored(undefined, { ...record, at: START + 30 * MIN }) })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 40 * 60 })
+    expect(w.logs).toEqual([`resuming cold. ${price}. ${hint}`])
+  })
+
+  test('/clear takes the pair off trial: the next conversation\'s first request proves nothing', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let sid = 'S1'
+    const store = stored()
+    // The new conversation's prefix is read from the cache, as a shared system prompt can be.
+    const fresh = usage({ cache_read_input_tokens: 20000, cache_creation_input_tokens: 0 })
+    world(on, [], { store, sid: () => sid, live: { tokens: 20000 }, steps: [fresh] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear' })
+    for await (const c of $.turn.step({ turnId: 'new', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+    await $.turn.complete(turn({ turnId: 'new', usage: fresh }))
+    expect(store.has('carried')).toBe(false)
   })
 
   test('a ping for another model is not on trial, whatever the builds', async ($, on) => {
@@ -5507,6 +5542,14 @@ describe('smart Auto keepwarm', () => {
     expect([...store.keys()].sort()).toEqual(['deadline:S2', 'smart:S2'])
     expect(store.get('smart:S2')).toBe(START + 32 * HOUR + 55 * MIN)
     expect(store.get('deadline:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+  })
+
+  test("a dead window's stored ownership goes at start even when the read of it fails", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START - MIN], ['smart:S1', START - MIN]])
+    world(on, [], { store, storeGate: async (op, key) => { if (op === 'get' && key === 'smart:S1') throw new Error('unreadable') } })
+    await $.session.start(session)
+    expect([...store.keys()]).toEqual([])
   })
 
   test("this session's own ended window is cleared on start, its stored ownership with it", smart, async ($, on) => {
