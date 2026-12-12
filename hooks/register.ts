@@ -125,9 +125,10 @@ export type State = {
    * A resume found the cache last touched inside the hour by another build: by a warm ping, or by the request behind the
    * last response. The first main response shows whether that pair of builds keeps the request prefix. `at` is when the
    * other build last touched the cache; `held` whether the stored list already held the pair, so only a verdict it does
-   * not hold is written; `base`, for a request, what it left cached (a ping's cache is the whole context).
+   * not hold is written; `base`, for a request, what it left cached (a ping's cache is the whole context); `model`, the
+   * session's model at the resume, which the first request must still use for its receipt to say anything of the builds.
    */
-  carried: { from: string; at: number; held: boolean; base?: number } | null
+  carried: { from: string; at: number; held: boolean; base?: number; model: string | null } | null
   /** The last main request of this turn: when it went out and what it left in the cache, written beside its build at the turn's end. */
   sent: { at: number; cached: number } | null
   lastModel: string | null
@@ -1333,14 +1334,14 @@ export const register: Register = (on, options) => {
           s.restoredPingAt = at
           s.waitForTurn = true
         }
-        if (from && (at || unproven)) s.carried = { from, at: at || unproven, held: at > 0 }
+        if (from && (at || unproven)) s.carried = { from, at: at || unproven, held: at > 0, model }
         if (unproven && line && isCold(s, now)) line = otherBuildText(unproven, now, rewriteText(s, e))
       }
       // No ping of another build to go by: the request behind the last response answers, when another build sent it. The
       // guard keeps that response's clock either way; the first request back, if it goes inside the hour of that request
       // (turn.step checks), reads what the request left cached, or does not, and so shows what the update kept.
       if (!s.carried && sent && (!e.model || e.model === model)) {
-        s.carried = { from: sent.from, at: sent.at, held: holdsPair(pairs, sent.from, s.build), base: sent.cached }
+        s.carried = { from: sent.from, at: sent.at, held: holdsPair(pairs, sent.from, s.build), base: sent.cached, model }
       }
       // A window the last process left open, and a cache cold by the real response's clock: no ping could go out while
       // Claude Code was closed. A ping on record inside the hour was sent for another model or build, so it is no restart
@@ -1463,19 +1464,16 @@ export const register: Register = (on, options) => {
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const submitSid = s.sid
-    if ((s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) || s.carried) {
+    // A ping restored for another model vouches for nothing: the guard goes back to the real response's clock. Whether
+    // the first request says anything of the builds is turn.step's to decide, which a slash command reaches too.
+    if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
       const restored = s.restoredPingAt
-      const carried = s.carried
       const model = await $.session.model()
       if (s.sid !== sid) return { drop: MOVED_TEXT }
-      if (model !== s.lastModel) {
-        if (restored && s.lastRequestAt === restored) {
-          s.lastRequestAt = s.lastResponseAt
-          s.restoredPingAt = 0
-        }
-        // What this send re-writes is the model's doing, and says nothing about the builds.
-        if (s.carried === carried) s.carried = null
+      if (s.lastRequestAt === restored && model !== s.lastModel) {
+        s.lastRequestAt = s.lastResponseAt
+        s.restoredPingAt = 0
       }
     }
     const now = await $.clock.now()
@@ -1602,6 +1600,12 @@ export const register: Register = (on, options) => {
       // only while the other build's ping is still inside the hour.
       if (s.carried && now - s.carried.at < TTL_MS) carried = s.carried
       s.carried = null
+      // What a request under another model re-writes is that model's doing and says nothing about the builds, however the
+      // turn began: a model switched since the resume settles nothing, after a prompt or a slash command alike.
+      if (carried) {
+        const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
+        if (model !== carried.model) carried = null
+      }
     }
     const previous = s.ctx
     const r = yield* next(e)

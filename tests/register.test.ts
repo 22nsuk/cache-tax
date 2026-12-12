@@ -679,6 +679,20 @@ describe('a warm ping across a Claude Code update', () => {
     expect(store.get('carried')).toEqual([[OLDER, THIS]])
   })
 
+  test('a slash command that starts the first turn after a model switch settles nothing either', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let model = record.model
+    const store = stored([[OLDER, THIS]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model += '[1m]'
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1[1m]', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
   test('a restart inside the hour puts the pair on trial without a line, and a warm first response records it', async ($, on) => {
     mock.clock(on, { now: START + 55 * MIN })
     const store = stored()
@@ -895,6 +909,33 @@ describe('the last request across a Claude Code update', () => {
     model = 'claude-opus-5-5'
     await back($, broke)
     expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model switched before a slash command that starts the first turn back puts nothing on trial either', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let model = 'claude-fable-5-1'
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model = 'claude-opus-5-5'
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-opus-5-5', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model lookup that fails at the first step back settles nothing, and the step goes on', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let failing = false
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [broke], modelGate: async () => { if (failing) throw new Error('model down') } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    failing = true
+    await back($, broke)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+    expect(store.get('built:S1')).toEqual({ at: START + 40 * MIN, responseAt: START + 40 * MIN, cached: 200000, build: THIS })
   })
 
   for (const [name, end] of [
