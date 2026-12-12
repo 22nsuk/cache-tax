@@ -838,6 +838,21 @@ describe('the last request across a Claude Code update', () => {
     expect(store.get('carried')).toEqual([other])
   })
 
+  test('a ping of the older build goes on trial ahead of the last request: inside the hour itself, it settles a pair the request no longer can', async ($, on) => {
+    // The ping at minute 50 is twenty minutes old at the return; the request behind the response, seventy-two.
+    mock.clock(on, { now: START + 70 * MIN })
+    const store = new Map<string, unknown>([
+      ['deadline:S1', START + 3 * HOUR],
+      ['warm:S1', { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: OLDER }],
+      ['built:S1', sent],
+    ])
+    world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 70 * 60, prompt_cache_likely_expired: true })
+    await back($, kept)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
   test('a pair the list already holds is not written again when the return reads the cache', async ($, on) => {
     mock.clock(on, { now: START + 40 * MIN })
     let writes = 0
