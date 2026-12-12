@@ -764,6 +764,183 @@ describe('a warm ping across a Claude Code update', () => {
   })
 })
 
+describe('the last request across a Claude Code update', () => {
+  const OLDER = '1.2.2@older-build'
+  const THIS = '1.2.3@test-build'
+  const kept = usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 500 })
+  const broke = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+  const other = ['1.2.0@a', '1.2.1@b']
+  // The older build's last request went out two minutes before the response it answered with, at START; an update
+  // closed Claude Code before any ping, and the conversation is resumed forty minutes after that response.
+  const sent = { at: START - 2 * MIN, responseAt: START, cached: 200000, build: OLDER }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 40 * 60, context_tokens: 200000, prompt_cache_likely_expired: false }
+  // The first request back and its turn; a refused send is sent again, as a person would.
+  const back = async ($: Parameters<TestBody>[0], u: TurnUsage) => {
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: u }))
+  }
+
+  test('a turn stores which build sent its last main request, when, and what that request left cached', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const agent = usage({ cache_read_input_tokens: 9000, cache_creation_input_tokens: 100 })
+    world(on, [], { store, version: { version: '1.2.2', builtAt: 'older-build' }, steps: [usage({ cache_read_input_tokens: 150000 }), kept, agent], stepGate: () => clock.advance(MIN) })
+    await $.session.start(session)
+    expect((await $.prompt.submit(prompt('go'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 't', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+    for await (const c of $.turn.step({ turnId: 't', index: 1, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    // A subagent's request is not the conversation's.
+    for await (const c of $.turn.step({ turnId: 't', index: 0, agentId: 'a1', model: 'claude-fable-5-1', messageCount: 1 })) void c
+    await $.turn.complete(turn({ turnId: 't', usage: kept }))
+    expect(store.get('built:S1')).toEqual({ at: START + MIN, responseAt: START + 3 * MIN, cached: 200500, build: OLDER })
+  })
+
+  for (const [name, entries] of [
+    ['no warm ping on record', []],
+    ['a warm ping of an earlier break on record', [['warm:S1', { at: START - 70 * MIN, responseAt: START - 2 * HOUR, model: 'claude-fable-5-1', build: OLDER }]]],
+  ] as const) {
+    test(`with ${name}, a return inside the hour under a new build that reads what the last request cached records the pair`, async ($, on) => {
+      mock.clock(on, { now: START + 40 * MIN })
+      const store = new Map<string, unknown>([['deadline:S1', START + 3 * HOUR], ['built:S1', sent], ...entries])
+      const w = world(on, [], { store, steps: [kept] })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([])
+      expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+      await back($, kept)
+      expect(store.get('carried')).toEqual([[OLDER, THIS]])
+      expect(store.get('built:S1')).toEqual({ at: START + 40 * MIN, responseAt: START + 40 * MIN, cached: 200500, build: THIS })
+    })
+  }
+
+  test('a return inside the hour that re-writes what the last request cached takes the pair off the list', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS], other]]])
+    world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, broke)
+    expect(store.get('carried')).toEqual([other])
+  })
+
+  test('a pair the list already holds is not written again when the return reads the cache', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let writes = 0
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [kept], storeGate: async (op, key) => { if (op !== 'get' && key === 'carried') writes++ } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, kept)
+    expect(writes).toBe(0)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  for (const [name, record, wait] of [
+    ['the record of an earlier response', { ...sent, at: START - 12 * MIN, responseAt: START - 10 * MIN }, 0],
+    ['a record of this very build', { ...sent, build: THIS }, 0],
+    ['a last request more than an hour before the return', { ...sent, at: START - 25 * MIN }, 0],
+    ['a first request back after the hour has passed', sent, 25 * MIN],
+    ['a record with nothing cached', { ...sent, cached: 0 }, 0],
+    ['a record sent after its own response', { ...sent, at: START + MIN }, 0],
+    ['a record without its build', { at: sent.at, responseAt: sent.responseAt, cached: sent.cached }, 0],
+    ['a word', 'yes', 0],
+  ] as const) {
+    for (const held of [true, false]) {
+      test(`${name} settles nothing: ${held ? 'a pair held stays through a re-write' : 'a read of the cache stores no pair'}`, async ($, on) => {
+        const clock = mock.clock(on, { now: START + 40 * MIN })
+        const store = new Map<string, unknown>([['built:S1', record], ...(held ? [['carried', [[OLDER, THIS]]] as const] : [])])
+        const u = held ? broke : kept
+        world(on, [], { store, steps: [u] })
+        await $.session.start(session)
+        await $.classic.SessionStart(resume)
+        if (wait) await clock.advance(wait)
+        await back($, u)
+        expect(store.get('carried')).toEqual(held ? [[OLDER, THIS]] : undefined)
+      })
+    }
+  }
+
+  test('what the last request cached is the measure, not the resumed context: a long last answer is no re-write', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    // The resumed context counts the last answer's 30,000 tokens, which that request could not have cached.
+    const store = new Map<string, unknown>([['built:S1', sent]])
+    const u = usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 31000 })
+    world(on, [], { store, steps: [u] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, context_tokens: 230000 })
+    await back($, u)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a resume that names another model puts nothing on trial, even for a first turn a slash command starts', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, model: 'claude-opus-5-5' })
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model switched before the first send back puts nothing on trial: its re-write is the model\'s doing', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let model = 'claude-fable-5-1'
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model = 'claude-opus-5-5'
+    await back($, broke)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  for (const [name, end] of [
+    ['/clear', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ source: 'clear' })
+    }],
+    ['an in-process resume', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S2' } })
+    }],
+    ['a compaction', async ($: Parameters<TestBody>[0]) => {
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    }],
+  ] as const) {
+    test(`${name} forgets the last request: the cache holds another prefix now`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      world(on, [], { store, steps: [kept] })
+      await $.session.start(session)
+      for await (const c of $.turn.step({ turnId: 't', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+      await $.turn.complete(turn({ turnId: 't', usage: kept }))
+      expect(store.has('built:S1')).toBe(true)
+      await end($)
+      expect(store.has('built:S1')).toBe(false)
+    })
+  }
+
+  test('at start, every other session\'s last request an hour old goes, unreadable ones too, and nothing waits on it', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([
+      ['built:old', { ...sent, at: START - HOUR }],
+      ['built:fresh', { ...sent, at: START - HOUR + MIN }],
+      ['built:junk', 'yes'],
+      ['built:S1', { ...sent, at: START - 3 * HOUR }],
+      ['deadline:other', START - MIN],
+    ])
+    const release = latch()
+    world(on, [], { store, storeGate: async (op, key) => { if (op === 'get' && key === 'built:old') await release.wait } })
+    await $.session.start(session)
+    expect(store.has('built:old')).toBe(true)
+    release.open()
+    for (let i = 0; i < 200 && store.has('built:old'); i++) await Promise.resolve()
+    expect([...store.keys()].sort()).toEqual(['built:S1', 'built:fresh', 'deadline:other'])
+  })
+})
+
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
     mock.clock(on, { now: START })
