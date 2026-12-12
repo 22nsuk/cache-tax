@@ -25,6 +25,8 @@ const KEY_SMART = 'smart'
 const KEY_CARRIED = 'carried'
 // Per session: the build that sent the conversation's last main request, when, and what that request left in the cache.
 const KEY_BUILT = 'built'
+// Per session: true while /keepwarm off has paused smart keepwarm, so a restart that resumes the conversation keeps it paused.
+const KEY_PAUSED = 'paused'
 const MAX_CARRIED = 8
 // The stored refusal names the last response, which a resumed process rebuilds from whole seconds and the running one
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
@@ -606,6 +608,11 @@ function forgetSent($: EngineInterface, s: State, sid: string) {
   return persist($, s, `${KEY_BUILT}:${sid}`).catch(() => {})
 }
 
+/** Stores whether /keepwarm off has smart keepwarm paused under the session's id. Optional: unwritten, a restart resumes smart. */
+function storePause($: EngineInterface, s: State, sid: string, paused: boolean) {
+  return persist($, s, `${KEY_PAUSED}:${sid}`, paused || undefined).catch(() => {})
+}
+
 /**
  * Deletes every other session's record of its last request once that request is an hour old, unreadable records included:
  * no resume can put an older one on trial, and one is written per conversation, so they would otherwise pile up in the
@@ -701,7 +708,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
-  await Promise.all([...keys.map(key => persist($, s, key)), storeSmart($, s, ending), forgetWarmPing($, s, ending), forgetSent($, s, ending)])
+  await Promise.all([...keys.map(key => persist($, s, key)), storeSmart($, s, ending), forgetWarmPing($, s, ending), forgetSent($, s, ending), storePause($, s, ending, false)])
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
 
@@ -730,7 +737,12 @@ async function reseat($: EngineInterface, s: State) {
   // The host still answers with the conversation being ended: the next one is not there to seat yet, so nothing is
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
+  // Only a conversation that ended in this process hands its pause on: the first seat of a process, which the classic
+  // resume can make before session.start on the CLI, leaves the stored pause for session.start to read.
+  const moved = s.endingSid !== ''
   const now = await seat($, s, id)
+  // The pause belongs to the process, as /keepwarm off's reply says, so the next conversation is stored as this one was.
+  if (moved && autoWarm === 'smart') void storePause($, s, s.sid, s.smartPaused)
   if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id, still smart's if it was.
   else if (s.deadline) await startWindow($, s, s.deadline - now, s.every, s.offs, s.alwaysGen, s.sid, s.deadline === s.smartDeadline)
@@ -1189,6 +1201,8 @@ export const register: Register = (on, options) => {
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
     // Optional: a failed read leaves a restored window counting as armed by hand.
     const savedSmart = await $.store.get(`${KEY_SMART}:${sid}`).catch(() => undefined)
+    // Optional too: unread, smart resumes, as it did before the pause was stored.
+    const savedPause = autoWarm === 'smart' ? await $.store.get(`${KEY_PAUSED}:${sid}`).catch(() => undefined) : undefined
     const guardStart = guardRead()
     adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
@@ -1203,6 +1217,8 @@ export const register: Register = (on, options) => {
       // such a window and never shortens or closes it, and the ownership that no longer holds is taken off the store.
       s.smartDeadline = autoWarm === 'smart' && s.deadline > 0 && savedSmart === s.deadline ? s.deadline : 0
       if (savedSmart !== undefined && !s.smartDeadline) void storeSmart($, s, sid)
+      // A /keepwarm off before the restart still pauses smart: the reply promised it for this session.
+      if (savedPause === true) s.smartPaused = true
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
@@ -1343,8 +1359,12 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (command !== s.commandGen && mode !== 'status') return { text: 'keepwarm was superseded by a newer command or conversation' }
     // Off pauses smart keepwarm in this process, set before any await so a turn finishing meanwhile cannot re-arm;
-    // any arming command hands the turns back to it.
-    if (mode !== 'status') s.smartPaused = mode === 'off'
+    // any arming command hands the turns back to it. Stored under the conversation's id, so a restart that resumes it
+    // keeps the pause; nothing waits on that write, and a later command's write lands after it.
+    if (mode !== 'status') {
+      s.smartPaused = mode === 'off'
+      if (s.sid && autoWarm === 'smart') void storePause($, s, s.sid, s.smartPaused)
+    }
     // Under smart, the reply also says what the next turn arms, whose window is open and this break's spend.
     const withSmart = (text: string) => ({ text: [text, ...smartLines(s, now)].join('\n') })
     if (words[0] === 'off') {

@@ -5619,6 +5619,114 @@ describe('smart Auto keepwarm', () => {
     expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
   })
 
+  test('/keepwarm off stores the pause under the conversation; status leaves it, an arming /keepwarm takes it off', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, warms(1), { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', 'off'))
+    expect(store.get('paused:S1')).toBe(true)
+    await $.command.run(run('keepwarm', 'status'))
+    expect(store.get('paused:S1')).toBe(true)
+    await $.command.run(run('keepwarm', '1h'))
+    expect(store.has('paused:S1')).toBe(false)
+    await $.command.run(run('keepwarm', 'off'))
+    await $.command.run(run('keepwarm', 'always'))
+    expect(store.has('paused:S1')).toBe(false)
+  })
+
+  test('a restart that resumes the conversation keeps smart paused: the first turn back arms nothing, says nothing', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 2 * HOUR })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const w = world(on, warms(2), { store })
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect(w.logs.filter(line => /^smart keepwarm is on/.test(line))).toEqual([])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nsmart       paused in this session by /keepwarm off; the next arming /keepwarm resumes it')
+    await $.command.run(run('keepwarm', '1h'))
+    expect(store.has('paused:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  test('the CLI\'s classic resume before session.start leaves the stored pause for the start to read', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 2 * HOUR })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const w = world(on, warms(2), { store })
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    await $.session.start(session)
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    expect(store.get('paused:S1')).toBe(true)
+  })
+
+  for (const [name, value, fail] of [['a word', 'yes', false], ['a failed read', true, true]] as const) {
+    test(`${name} where the pause belongs pauses nothing`, smart, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['paused:S1', value]])
+      const w = world(on, warms(1), { store, storeGate: async (op, key) => { if (fail && op === 'get' && key === 'paused:S1') throw new Error('store down') } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    })
+  }
+
+  test('an arming /keepwarm while the start still reads the pause wins over it', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'paused:S1') { entered.open(); await release.wait }
+    } })
+    const starting = $.session.start(session)
+    await entered.wait
+    await $.command.run(run('keepwarm', '1h'))
+    release.open()
+    await starting
+    expect(store.has('paused:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  for (const [name, end] of [
+    ['/clear', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ source: 'clear' })
+    }],
+    ['an in-process resume', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S2' } })
+      await $.classic.SessionStart({ session_id: 'S2', source: 'resume' })
+    }],
+  ] as const) {
+    test(`${name} hands the process's pause on to the next conversation, and its absence too`, smart, async ($, on) => {
+      mock.clock(on, { now: START })
+      let sid = 'S1'
+      const store = new Map<string, unknown>()
+      world(on, [], { store, sid: () => sid })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', 'off'))
+      sid = 'S2'
+      await end($)
+      expect(store.has('paused:S1')).toBe(false)
+      expect(store.get('paused:S2')).toBe(true)
+      // Back in S1, unpaused, from a process that never paused: the stored pause of S2 is not this process's.
+      await $.command.run(run('keepwarm', '1h'))
+      store.set('paused:S1', true)
+      sid = 'S1'
+      await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
+      expect([...store.keys()].filter(key => key.startsWith('paused:'))).toEqual([])
+    })
+  }
+
   test('a longer window armed by hand stays', smart, async ($, on) => {
     mock.clock(on, { now: START })
     const w = world(on, [])
@@ -5666,7 +5774,8 @@ describe('smart Auto keepwarm', () => {
     await $.turn.complete(turn())
     expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
     await $.command.run(run('keepwarm', 'off'))
-    expect([...store.keys()]).toEqual([])
+    // Only the pause is left, for a restart that resumes this conversation.
+    expect([...store.keys()]).toEqual(['paused:S1'])
   })
 
   test("a window restored after a restart is still smart's own, so the first turn back sizes it again", smart, async ($, on) => {
@@ -5750,7 +5859,7 @@ describe('smart Auto keepwarm', () => {
     expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off; smart keepwarm waits for your next /keepwarm in this session')
     release.open()
     await starting
-    expect([...store.keys()]).toEqual([])
+    expect([...store.keys()]).toEqual(['paused:S1'])
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
