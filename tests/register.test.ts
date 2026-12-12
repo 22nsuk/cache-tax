@@ -700,6 +700,33 @@ describe('a warm ping across a Claude Code update', () => {
       expect(store.get('carried')).toEqual([[OLDER, THIS]])
     })
   }
+
+  test('the first step back returns while the pairs are still being read, and the pair is stored behind it', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored()
+    const entered = latch(), release = latch()
+    let held = false
+    world(on, [], { store, steps: [kept], storeGate: async (op, key) => {
+      if (held && op === 'get' && key === 'carried') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    held = true
+    let done = false
+    const stepping = (async () => {
+      for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+      done = true
+    })()
+    await entered.wait
+    for (let i = 0; i < 200 && !done; i++) await Promise.resolve()
+    expect(done).toBe(true)
+    expect(store.has('carried')).toBe(false)
+    release.open()
+    await stepping
+    await $.turn.complete(turn({ turnId: 'back', usage: kept }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
 })
 
 describe('overlapping keepwarm settings', () => {

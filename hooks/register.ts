@@ -1519,8 +1519,9 @@ export const register: Register = (on, options) => {
       s.idleGen++
       await arm($, s)
     }
-    // Only a verdict the store does not already hold is written, last, so nothing of this request waits on it.
-    if (carried && kept !== null && kept !== carried.relied) await noteCarried($, s, carried.from, s.build, kept)
+    // Only a verdict the store does not already hold is written. Nothing waits on it: the step returns now, and the write,
+    // optional from end to end and touching no state, lands behind it.
+    if (carried && kept !== null && kept !== carried.relied) void noteCarried($, s, carried.from, s.build, kept)
     return r
   })
 
