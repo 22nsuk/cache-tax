@@ -168,6 +168,8 @@ export type State = {
   inFlight: boolean
   stepWrites: StepWrites | null
   endingSid: string
+  /** The conversation that ended was left by an in-process resume, not /clear: the one it opens may hold a pause of its own. */
+  endingResume: boolean
   /** The model already named in the no-price notice, so it is said once per model. */
   unpricedTold: string
   /** /keepwarm off under smart keepwarm: no turn arms a window until the next arming /keepwarm, in this process. */
@@ -700,6 +702,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
   resetForClear(s)
   s.sid = ''
   s.endingSid = ending
+  s.endingResume = reason === 'resume'
   // /clear ends the conversation the window was armed for. A resume carries the window on to the next one, under its
   // id: the old id's keys go here, or a /keepwarm off there could never find them and the old session would re-arm them.
   if (reason === 'clear') {
@@ -721,6 +724,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
+  s.endingResume = false
   s.lastModel = await $.session.model()
   const usage = await $.session.usage()
   const now = await $.clock.now()
@@ -740,8 +744,28 @@ async function reseat($: EngineInterface, s: State) {
   // Only a conversation that ended in this process hands its pause on: the first seat of a process, which the classic
   // resume can make before session.start on the CLI, leaves the stored pause for session.start to read.
   const moved = s.endingSid !== ''
-  const now = await seat($, s, id)
-  // The pause belongs to the process, as /keepwarm off's reply says, so the next conversation is stored as this one was.
+  const resumed = moved && s.endingResume
+  const commandGen = s.commandGen
+  const windowGen = s.windowGen
+  let now = await seat($, s, id)
+  // An in-process resume opens a conversation that a /keepwarm off may have paused in an earlier process: either pause
+  // holds, the process's or the conversation's. Optional, like the read at session.start, and decided the same way: a
+  // command or a window opened during the read wins over it.
+  if (resumed && autoWarm === 'smart' && !s.smartPaused) {
+    const saved = await $.store.get(`${KEY_PAUSED}:${id}`).catch(() => undefined)
+    if (s.sid !== id) return
+    if (saved === true && s.commandGen === commandGen && s.windowGen === windowGen) {
+      s.smartPaused = true
+      // A window smart opened for the conversation that ended is not carried into one that is paused.
+      if (s.deadline && s.deadline === s.smartDeadline) {
+        s.deadline = 0
+        s.every = PING_AFTER_MS
+        s.smartDeadline = 0
+      }
+    }
+    now = await $.clock.now()
+  }
+  // The pause the process holds goes on to the next conversation, as /keepwarm off's reply says.
   if (moved && autoWarm === 'smart') void storePause($, s, s.sid, s.smartPaused)
   if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id, still smart's if it was.
@@ -1104,7 +1128,7 @@ export function freshState(): State {
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, guardGen: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
-    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
+    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', endingResume: false, unpricedTold: '', testOnce: false,
     smartPaused: false, smartTold: false, smartDeadline: 0,
   }
 }
