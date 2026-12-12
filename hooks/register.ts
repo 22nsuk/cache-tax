@@ -20,6 +20,14 @@ const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ACKED = 'acked'
 const KEY_WARM = 'warm'
+const KEY_SMART = 'smart'
+// One value for every session: the pairs of Claude Code builds seen to keep the request prefix, newest last.
+const KEY_CARRIED = 'carried'
+// Per session: the build that sent the conversation's last main request, when, and what that request left in the cache.
+const KEY_BUILT = 'built'
+// Per session: true while /keepwarm off has paused smart keepwarm, so a restart that resumes the conversation keeps it paused.
+const KEY_PAUSED = 'paused'
+const MAX_CARRIED = 8
 // The stored refusal names the last response, which a resumed process rebuilds from whole seconds and the running one
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
 const ACK_SLACK_MS = 60 * 1000
@@ -27,6 +35,7 @@ const KEY_ALWAYS = 'always'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
+const CLEAR_HINT = '/clear and paste a summary if you only need the conclusions.'
 /** What a model lookup that threw stands for: the model is unknown, unlike a host that answers with none. */
 const LOOKUP_FAILED = Symbol('lookup failed')
 
@@ -108,6 +117,20 @@ export type State = {
   lastResponseAt: number
   build: string
   restoredPingAt: number
+  /** Whether this process's start found the conversation's window still open in the store; null until session.start has looked. */
+  restored: boolean | null
+  /** A resume found that window restored and the cache cold: a restart cut warming off, and the row says so until a request moves the clock. */
+  cutOff: boolean
+  /**
+   * A resume found the cache last touched inside the hour by another build: by a warm ping, or by the request behind the
+   * last response. The first main response shows whether that pair of builds keeps the request prefix. `at` is when the
+   * other build last touched the cache; `held` whether the stored list already held the pair, so only a verdict it does
+   * not hold is written; `base`, for a request, what it left cached (a ping's cache is the whole context); `model`, the
+   * session's model at the resume, which the first request must still use for its receipt to say anything of the builds.
+   */
+  carried: { from: string; at: number; held: boolean; base?: number; model: string | null } | null
+  /** The last main request of this turn: when it went out and what it left in the cache, written beside its build at the turn's end. */
+  sent: { at: number; cached: number } | null
   lastModel: string | null
   ctx: number
   compacted: boolean
@@ -146,13 +169,15 @@ export type State = {
   inFlight: boolean
   stepWrites: StepWrites | null
   endingSid: string
+  /** The conversation that ended was left by an in-process resume, not /clear: the one it opens may hold a pause of its own. */
+  endingResume: boolean
   /** The model already named in the no-price notice, so it is said once per model. */
   unpricedTold: string
   /** /keepwarm off under smart keepwarm: no turn arms a window until the next arming /keepwarm, in this process. */
   smartPaused: boolean
   /** Smart keepwarm told this conversation that it keeps the cache warm; told once, at the first window it opens. */
   smartTold: boolean
-  /** The deadline smart keepwarm last set. While the open window still ends there it is smart's own, and each turn re-sizes it. */
+  /** The deadline smart keepwarm last set, stored beside the window so a restart restores it. While the open window still ends there it is smart's own, and each turn re-sizes it. */
   smartDeadline: number
 }
 
@@ -313,6 +338,11 @@ export function resetForClear(s: State) {
   s.lastRequestAt = 0
   s.lastResponseAt = 0
   s.restoredPingAt = 0
+  // The next conversation was not restored by this process's start, whatever window it carries.
+  s.restored = false
+  s.cutOff = false
+  s.carried = null
+  s.sent = null
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
@@ -353,8 +383,33 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   s.prefixReady = false
   s.preCompactCtx = 0
   if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
+  return `resuming cold. ${rewriteText(s, e)}. ${CLEAR_HINT}`
+}
+
+/** What the first message of a cold resume pays: the host's own estimate where it gave one. */
+function rewriteText(s: State, e: ResumeFields): string {
   const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
-  return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
+  return `The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}`
+}
+
+/**
+ * The line for a resume that finds its window restored and the cache cold: a restart cut warming off. `pingAt` is the last
+ * ping on record since the conversation's last response, 0 without one; `rewrite` is the price, where the resume gave one.
+ */
+function cutOffText(pingAt: number, responseAt: number, now: number, rewrite: string | null): string {
+  const last = pingAt ? `keepwarm's last ping went out ${fmtDuration(now - pingAt)} ago`
+    : `no keepwarm ping is on record since the last response ${fmtDuration(now - responseAt)} ago`
+  return `resuming cold: ${last} and none could be sent while Claude Code was closed, so the cache went cold. ` +
+    (rewrite ? `${rewrite}, and pings start again after it. ${CLEAR_HINT}` : 'Pings start again after your next message.')
+}
+
+/**
+ * The line for a cold resume whose last ping is inside the hour but went out under another build, with nothing yet to show
+ * that the two share a request prefix: the guard keeps the real response's clock, and the price is said to be an upper bound.
+ */
+function otherBuildText(pingAt: number, now: number, rewrite: string): string {
+  return `resuming cold. ${rewrite}. A keepwarm ping went out ${fmtDuration(now - pingAt)} ago under another Claude Code build, ` +
+    `so the cache may still be warm if the update left the request prefix unchanged, and this estimate may be too high. ${CLEAR_HINT}`
 }
 
 /** A transcript resumed without the time of its last response: that response came after its first launch, so an hour after that launch the cache may be cold. */
@@ -379,7 +434,8 @@ function markCompacted($: EngineInterface, s: State) {
   s.ackedAt = 0
   s.restoredPingAt = 0
   outdate(s)
-  if (s.sid) void forgetWarmPing($, s, s.sid)
+  // The cache now holds another prefix: neither the last ping's record nor the last request's says anything of it.
+  if (s.sid) void Promise.all([forgetWarmPing($, s, s.sid), forgetSent($, s, s.sid)])
 }
 
 function statusText(s: State, now: number): string | undefined {
@@ -388,7 +444,7 @@ function statusText(s: State, now: number): string | undefined {
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
+    : isCold(s, now) ? ` · ${s.cutOff ? 'warming was cut off by a restart' : 'cold now'}, first ping ${fmtDuration(s.every)} after the next turn`
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(idleBudgetUsd(s))} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
@@ -481,16 +537,108 @@ function validDeadline(value: unknown, now: number): value is number {
   return typeof value === 'number' && value > now && value <= now + MAX_WINDOW_MS
 }
 
-function matchingWarmPing(value: unknown, build: string, model: string | null, responseAt: number, now: number): number {
+/** When the stored record's ping went out, if it followed this conversation's last real response, whatever model and build sent it; 0 otherwise. */
+function recordedPingAt(value: unknown, responseAt: number, now: number): number {
+  if (!value || typeof value !== 'object') return 0
+  const ping = value as Record<string, unknown>
+  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
+  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at <= now ? ping.at : 0
+}
+
+/** The stored pairs of builds, [the ping's, the one that read its cache warm]; anything else stored there is no pair. */
+function carriedPairs(value: unknown): Array<[string, string]> {
+  return Array.isArray(value) ? value.filter((pair): pair is [string, string] => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') : []
+}
+
+/** The build a stored record's ping went out under, when it is not this one; '' otherwise. */
+function otherBuild(value: unknown, build: string): string {
+  const from = value && typeof value === 'object' ? (value as Record<string, unknown>).build : undefined
+  return typeof from === 'string' && from && from !== build ? from : ''
+}
+
+/**
+ * When the stored warm ping went out, if it still vouches for the cache: sent for this model after the conversation's last
+ * real response, inside the hour, and under this build or one that `carried` pairs with it. 0 otherwise.
+ */
+function matchingWarmPing(value: unknown, build: string, model: string | null, responseAt: number, now: number, carried?: unknown): number {
   if (!model || !value || typeof value !== 'object') return 0
   const ping = value as Record<string, unknown>
-  if (ping.build !== build || ping.model !== model) return 0
-  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
-  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at > now - TTL_MS && ping.at <= now ? ping.at : 0
+  if (ping.model !== model) return 0
+  if (ping.build !== build && !carriedPairs(carried).some(([from, to]) => from === ping.build && to === build)) return 0
+  const at = recordedPingAt(value, responseAt, now)
+  return now - at < TTL_MS ? at : 0
+}
+
+/**
+ * The stored record of the conversation's last main request, when another build sent it and it is the request behind the
+ * last response: when it went out, what it left cached and the build. Null for anything else, a record of this build included.
+ */
+function sentByOtherBuild(value: unknown, build: string, responseAt: number, now: number): { from: string; at: number; cached: number } | null {
+  if (!value || typeof value !== 'object') return null
+  const sent = value as Record<string, unknown>
+  if (typeof sent.build !== 'string' || !sent.build || sent.build === build) return null
+  if (typeof sent.responseAt !== 'number' || !(Math.abs(sent.responseAt - responseAt) < ACK_SLACK_MS)) return null
+  if (typeof sent.at !== 'number' || !(sent.at <= sent.responseAt && sent.at <= now)) return null
+  // A record that cached nothing goes on trial and settles nothing: the verdict needs more than nothing to have been read.
+  return typeof sent.cached === 'number' ? { from: sent.build, at: sent.at, cached: sent.cached } : null
+}
+
+/** Whether the stored list holds this pair of builds, the cache's then this one. */
+function holdsPair(value: unknown, from: string, to: string): boolean {
+  return carriedPairs(value).some(pair => pair[0] === from && pair[1] === to)
+}
+
+/**
+ * Stores what the first response after a build change showed: the pair kept the request prefix and is added, or it did not
+ * and a pair held goes. Optional from end to end, and nothing of the state is read after the wait, so nothing here can undo
+ * a newer command: a failure leaves the pair unproven, and an unproven pair leaves the guard asking.
+ */
+async function noteCarried($: EngineInterface, s: State, from: string, to: string, kept: boolean) {
+  try {
+    const pairs = carriedPairs(await $.store.get(KEY_CARRIED)).filter(pair => pair[0] !== from || pair[1] !== to)
+    if (kept) pairs.push([from, to])
+    await persist($, s, KEY_CARRIED, pairs.length ? pairs.slice(-MAX_CARRIED) : undefined)
+  } catch {
+    // Unproven is the safe side.
+  }
 }
 
 function forgetWarmPing($: EngineInterface, s: State, sid: string) {
   return persist($, s, `${KEY_WARM}:${sid}`).catch(() => {})
+}
+
+function forgetSent($: EngineInterface, s: State, sid: string) {
+  return persist($, s, `${KEY_BUILT}:${sid}`).catch(() => {})
+}
+
+/** Stores whether /keepwarm off has smart keepwarm paused under the session's id. Optional: unwritten, a restart resumes smart. */
+function storePause($: EngineInterface, s: State, sid: string, paused: boolean) {
+  return persist($, s, `${KEY_PAUSED}:${sid}`, paused || undefined).catch(() => {})
+}
+
+/**
+ * Deletes every other session's record of its last request once that request is an hour old, unreadable records included:
+ * no resume can put an older one on trial, and one is written per conversation, so they would otherwise pile up in the
+ * shared store. Unlike a window, a record lost to a race with its session's next write costs that session only the evidence
+ * of one update, never a ping or a question, so the read then delete the window keys must not risk is safe here. This
+ * session's own record is the resume's to read and the next turn's to replace. Optional, and nothing waits on it.
+ */
+async function pruneSent($: EngineInterface, s: State, sid: string, now: number) {
+  const prefix = `${KEY_BUILT}:`
+  const keys = (await $.store.keys()).filter(key => key.startsWith(prefix) && key !== prefix + sid)
+  await Promise.all(keys.map(async key => {
+    const value = await $.store.get(key).catch(() => undefined)
+    const at = value && typeof value === 'object' ? (value as Record<string, unknown>).at : undefined
+    if (!(typeof at === 'number' && now - at < TTL_MS)) await persist($, s, key)
+  }))
+}
+
+/**
+ * Stores whose window is open under the session's id: the deadline smart keepwarm owns, or nothing for a window armed any
+ * other way. Optional, like the warm ping: a restored window whose ownership does not name its deadline counts as armed by hand.
+ */
+function storeSmart($: EngineInterface, s: State, sid: string, deadline?: number) {
+  return persist($, s, `${KEY_SMART}:${sid}`, deadline).catch(() => {})
 }
 
 // An in-flight store operation cannot be cancelled. Queue each key in intent order and let a newer
@@ -517,7 +665,7 @@ async function prune($: EngineInterface, s: State, now: number) {
     if (gen !== s.windowGen) return
     if (deadline === undefined || validDeadline(deadline, now)) continue
     const suffix = key.slice(KEY_DEADLINE.length)
-    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), suffix ? forgetWarmPing($, s, suffix.slice(1)) : undefined])
+    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), suffix ? storeSmart($, s, suffix.slice(1)) : undefined, suffix ? forgetWarmPing($, s, suffix.slice(1)) : undefined])
   }
 }
 
@@ -534,9 +682,11 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.retries = 0
   s.skipping = false
   s.skipSaid = false
+  s.restored = false
+  s.cutOff = false
   outdate(s)
   disarm(s)
-  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), forgetWarmPing($, s, s.sid)] : []
+  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), storeSmart($, s, s.sid), forgetWarmPing($, s, s.sid)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
   await Promise.all(deletes)
   updateStatus($, s, await $.clock.now())
@@ -553,6 +703,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
   resetForClear(s)
   s.sid = ''
   s.endingSid = ending
+  s.endingResume = reason === 'resume'
   // /clear ends the conversation the window was armed for. A resume carries the window on to the next one, under its
   // id: the old id's keys go here, or a /keepwarm off there could never find them and the old session would re-arm them.
   if (reason === 'clear') {
@@ -561,7 +712,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
-  await Promise.all([...keys.map(key => persist($, s, key)), forgetWarmPing($, s, ending)])
+  await Promise.all([...keys.map(key => persist($, s, key)), storeSmart($, s, ending), forgetWarmPing($, s, ending), forgetSent($, s, ending), storePause($, s, ending, false)])
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
 
@@ -574,6 +725,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
+  s.endingResume = false
   s.lastModel = await $.session.model()
   const usage = await $.session.usage()
   const now = await $.clock.now()
@@ -590,7 +742,32 @@ async function reseat($: EngineInterface, s: State) {
   // The host still answers with the conversation being ended: the next one is not there to seat yet, so nothing is
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
-  const now = await seat($, s, id)
+  // Only a conversation that ended in this process hands its pause on: the first seat of a process, which the classic
+  // resume can make before session.start on the CLI, leaves the stored pause for session.start to read.
+  const moved = s.endingSid !== ''
+  const resumed = moved && s.endingResume
+  const commandGen = s.commandGen
+  const windowGen = s.windowGen
+  let now = await seat($, s, id)
+  // An in-process resume opens a conversation that a /keepwarm off may have paused in an earlier process: either pause
+  // holds, the process's or the conversation's. Optional, like the read at session.start, and decided the same way: a
+  // command or a window opened during the read wins over it.
+  if (resumed && autoWarm === 'smart' && !s.smartPaused) {
+    const saved = await $.store.get(`${KEY_PAUSED}:${id}`).catch(() => undefined)
+    if (s.sid !== id) return
+    if (saved === true && s.commandGen === commandGen && s.windowGen === windowGen) {
+      s.smartPaused = true
+      // A window smart opened for the conversation that ended is not carried into one that is paused.
+      if (s.deadline && s.deadline === s.smartDeadline) {
+        s.deadline = 0
+        s.every = PING_AFTER_MS
+        s.smartDeadline = 0
+      }
+    }
+    now = await $.clock.now()
+  }
+  // The pause the process holds goes on to the next conversation, as /keepwarm off's reply says.
+  if (moved && autoWarm === 'smart') void storePause($, s, s.sid, s.smartPaused)
   if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id, still smart's if it was.
   else if (s.deadline) await startWindow($, s, s.deadline - now, s.every, s.offs, s.alwaysGen, s.sid, s.deadline === s.smartDeadline)
@@ -907,6 +1084,8 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
   await Promise.all([
     persist($, s, everyKey(s), every === PING_AFTER_MS ? undefined : every),
     persist($, s, deadlineKey(s), deadline),
+    // Whose window it is goes beside it: a window armed any other way takes smart's ownership off the store.
+    storeSmart($, s, s.sid, bySmart ? deadline : undefined),
   ])
   if (s.windowGen === windowGen) await arm($, s)
 }
@@ -946,11 +1125,11 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
+    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0, restored: null, cutOff: false, carried: null, sent: null,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, guardGen: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
-    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
+    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', endingResume: false, unpricedTold: '', testOnce: false,
     smartPaused: false, smartTold: false, smartDeadline: 0,
   }
 }
@@ -1042,14 +1221,29 @@ export const register: Register = (on, options) => {
     const windowGen = s.windowGen
     const commandGen = s.commandGen
     await prune($, s, now)
+    void pruneSent($, s, sid, now).catch(() => {})
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
+    // Optional: a failed read leaves a restored window counting as armed by hand.
+    const savedSmart = await $.store.get(`${KEY_SMART}:${sid}`).catch(() => undefined)
+    // Optional too: unread, smart resumes, as it did before the pause was stored.
+    const savedPause = autoWarm === 'smart' ? await $.store.get(`${KEY_PAUSED}:${sid}`).catch(() => undefined) : undefined
     const guardStart = guardRead()
     adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
-    if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
+    const restoring = s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid
+    // Decided before always opens a window of its own below: only a window the last process left open was cut off by the restart.
+    s.restored = restoring && validDeadline(saved, now)
+    if (restoring) {
       s.deadline = validDeadline(saved, now) ? saved : 0
+      // A restored window is still smart's own when the stored ownership names this very deadline and Auto keepwarm is
+      // still smart. Anything else, a torn write or another option included, counts as armed by hand: smart may lengthen
+      // such a window and never shortens or closes it, and the ownership that no longer holds is taken off the store.
+      s.smartDeadline = autoWarm === 'smart' && s.deadline > 0 && savedSmart === s.deadline ? s.deadline : 0
+      if (savedSmart !== undefined && !s.smartDeadline) void storeSmart($, s, sid)
+      // A /keepwarm off before the restart still pauses smart: the reply promised it for this session.
+      if (savedPause === true) s.smartPaused = true
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
@@ -1103,25 +1297,60 @@ export const register: Register = (on, options) => {
     const idleGen = s.idleGen
     const observedAt = await $.clock.now()
     if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
-    const line = seedFromResume(s, e, observedAt)
+    let line = seedFromResume(s, e, observedAt)
+    // Each resume decides anew whether a restart cut warming off and whether a build change is on trial. What
+    // session.start restored is read before anything waits.
+    s.cutOff = false
+    s.carried = null
+    const restored = s.restored
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
       const responseAt = s.lastResponseAt
-      const stored = await $.store.get(`${KEY_WARM}:${sid}`).catch(() => undefined)
-      if (stored) {
-        const [model, deadline] = await Promise.all([$.session.model(), $.store.get(`${KEY_DEADLINE}:${sid}`).catch(() => undefined)])
-        const now = await $.clock.now()
-        if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== responseAt || s.idleGen !== idleGen) return r
-        if (validDeadline(deadline, now) && (!e.model || e.model === model)) {
-          const at = matchingWarmPing(stored, s.build, model, responseAt, now)
-          if (at) {
-            s.lastRequestAt = at
-            s.restoredPingAt = at
-            s.waitForTurn = true
-          }
+      const [stored, built] = await Promise.all([
+        $.store.get(`${KEY_WARM}:${sid}`).catch(() => undefined),
+        $.store.get(`${KEY_BUILT}:${sid}`).catch(() => undefined),
+      ])
+      // The stored deadline also answers for session.start where this event came first, as it can on the CLI. A ping or a
+      // last request of another build asks which pairs of builds were seen to keep the request prefix: optional, and unread
+      // is unproven.
+      const from = otherBuild(stored, s.build)
+      const sent = sentByOtherBuild(built, s.build, responseAt, observedAt)
+      const [model, deadline, pairs] = stored || sent || restored === null
+        ? await Promise.all([
+          stored || sent ? $.session.model() : null,
+          stored || restored === null ? $.store.get(`${KEY_DEADLINE}:${sid}`).catch(() => undefined) : undefined,
+          from || sent ? $.store.get(KEY_CARRIED).catch(() => undefined) : undefined,
+        ])
+        : [null, undefined, undefined]
+      const now = await $.clock.now()
+      if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== responseAt || s.idleGen !== idleGen) return r
+      if (stored && validDeadline(deadline, now) && (!e.model || e.model === model)) {
+        const at = matchingWarmPing(stored, s.build, model, responseAt, now, pairs)
+        // Matching in all but the build, with no evidence for the pair: the clock stays on the real response, so the guard
+        // still asks, and the first response is watched for what the update kept.
+        const unproven = at || !from ? 0 : matchingWarmPing(stored, from, model, responseAt, now)
+        if (at) {
+          s.lastRequestAt = at
+          s.restoredPingAt = at
+          s.waitForTurn = true
         }
+        if (from && (at || unproven)) s.carried = { from, at: at || unproven, held: at > 0, model }
+        if (unproven && line && isCold(s, now)) line = otherBuildText(unproven, now, rewriteText(s, e))
       }
-      if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastRequestAt !== (s.restoredPingAt || responseAt)) return r
+      // No ping of another build to go by: the request behind the last response answers, when another build sent it. The
+      // guard keeps that response's clock either way; the first request back, if it goes inside the hour of that request
+      // (turn.step checks), reads what the request left cached, or does not, and so shows what the update kept.
+      if (!s.carried && sent && (!e.model || e.model === model)) {
+        s.carried = { from: sent.from, at: sent.at, held: holdsPair(pairs, sent.from, s.build), base: sent.cached, model }
+      }
+      // A window the last process left open, and a cache cold by the real response's clock: no ping could go out while
+      // Claude Code was closed. A ping on record inside the hour was sent for another model or build, so it is no restart
+      // that leaves this resume cold, and the line stands as it is.
+      const pingAt = recordedPingAt(stored, responseAt, now)
+      if ((restored ?? validDeadline(deadline, now)) && !s.restoredPingAt && isCold(s, now) && !(pingAt && now - pingAt < TTL_MS)) {
+        s.cutOff = true
+        line = cutOffText(pingAt, responseAt, now, line && rewriteText(s, e))
+      }
     }
     if (line && !s.restoredPingAt) $.ui.log(line)
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
@@ -1155,8 +1384,14 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (command !== s.commandGen && mode !== 'status') return { text: 'keepwarm was superseded by a newer command or conversation' }
     // Off pauses smart keepwarm in this process, set before any await so a turn finishing meanwhile cannot re-arm;
-    // any arming command hands the turns back to it.
-    if (mode !== 'status') s.smartPaused = mode === 'off'
+    // any arming command hands the turns back to it. Stored under the conversation's id, so a restart that resumes it
+    // keeps the pause; nothing waits on that write, and a later command's write lands after it. Only smart stores a
+    // pause, but an arming command takes one off under any Auto keepwarm, so a pause left from smart does not come back
+    // with the option.
+    if (mode !== 'status') {
+      s.smartPaused = mode === 'off'
+      if (s.sid && (autoWarm === 'smart' || !s.smartPaused)) void storePause($, s, s.sid, s.smartPaused)
+    }
     // Under smart, the reply also says what the next turn arms, whose window is open and this break's spend.
     const withSmart = (text: string) => ({ text: [text, ...smartLines(s, now)].join('\n') })
     if (words[0] === 'off') {
@@ -1229,6 +1464,8 @@ export const register: Register = (on, options) => {
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const submitSid = s.sid
+    // A ping restored for another model vouches for nothing: the guard goes back to the real response's clock. Whether
+    // the first request says anything of the builds is turn.step's to decide, which a slash command reaches too.
     if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
       const restored = s.restoredPingAt
@@ -1336,6 +1573,8 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     let sid = s.sid
     let gen = s.gen
+    let carried: State['carried'] = null
+    let sentAt = 0
     if (!e.agentId) {
       await reseat($, s)
       sid = s.sid
@@ -1353,17 +1592,41 @@ export const register: Register = (on, options) => {
         gen = s.gen
       }
       s.lastRequestAt = now
+      sentAt = now
+      // A request moves the cache clock: what a restart cut off is behind it.
+      s.restored = false
+      s.cutOff = false
+      // The first request after a resume across builds is the one whose response can show what the update kept, and
+      // only while the other build's ping is still inside the hour.
+      if (s.carried && now - s.carried.at < TTL_MS) carried = s.carried
+      s.carried = null
+      // What a request under another model re-writes is that model's doing and says nothing about the builds, however the
+      // turn began: a model switched since the resume settles nothing, after a prompt or a slash command alike.
+      if (carried) {
+        const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
+        if (model !== carried.model) carried = null
+      }
     }
     const previous = s.ctx
     const r = yield* next(e)
     if (s.sid !== sid) return r
     // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
     const u = r.usage
+    let kept: boolean | null = null
+    if (sentAt && u) s.sent = { at: sentAt, cached: u.cache_read_input_tokens + u.cache_creation_input_tokens }
     if (!e.agentId && u && !s.compacted) {
       const price = priceOf(u.model || e.model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
       const rewritten = rewrittenTokens(previous, u.cache_read_input_tokens, u.cache_creation_input_tokens)
       const was = s.stepWrites ?? { tokens: 0, usd: 0, priced: true, largest: 0 }
       s.stepWrites = { tokens: was.tokens + rewritten, usd: was.usd + (price ? rewritten * price[1] / 1e6 : 0), priced: was.priced && (rewritten === 0 || price != null), largest: Math.max(was.largest, rewritten) }
+      // Across a build change the same receipt is the evidence, against what the other build left cached: the context the
+      // resume brought for a ping, what its last request cached for a response. Any rewrite of that says the prefix broke,
+      // a read of most of it with none says it held, and anything between proves neither.
+      if (carried) {
+        const base = carried.base ?? previous
+        kept = rewrittenTokens(base, u.cache_read_input_tokens, u.cache_creation_input_tokens) > 0 ? false
+          : base > 0 && u.cache_read_input_tokens * 2 >= base ? true : null
+      }
     }
     if (!e.agentId && u && s.gen === gen && awaitingPrefix(s) && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
       // A response over the new prefix can wait on a tool before turn.complete. Its summary write still scores nothing.
@@ -1377,6 +1640,9 @@ export const register: Register = (on, options) => {
       s.idleGen++
       await arm($, s)
     }
+    // Only a verdict the store does not already hold is written. Nothing waits on it: the step returns now, and the write,
+    // optional from end to end and touching no state, lands behind it.
+    if (carried && kept !== null && kept !== carried.held) void noteCarried($, s, carried.from, s.build, kept)
     return r
   })
 
@@ -1400,8 +1666,21 @@ export const register: Register = (on, options) => {
     if (s.sid !== sid) return r
     // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
     // A turn aborted before it sent anything touched no cache, so it leaves the clock alone.
-    if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) s.lastRequestAt = now
-    if (e.usage || (!e.isAborted && e.reason !== 'error')) s.lastResponseAt = now
+    if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) {
+      s.lastRequestAt = now
+      s.restored = false
+      s.cutOff = false
+      // A turn that raised no step leaves only summed usage, which can hide a rewrite: no verdict on a build change.
+      s.carried = null
+    }
+    const sent = s.sent
+    s.sent = null
+    if (e.usage || (!e.isAborted && e.reason !== 'error')) {
+      s.lastResponseAt = now
+      // Which build sent the request behind this response, when, and what it left cached: after an update, a return inside
+      // the hour reads that cache under the next build. Optional, like the warm ping, and nothing waits on it.
+      if (sent && s.build) void persist($, s, `${KEY_BUILT}:${sid}`, { at: sent.at, responseAt: now, cached: sent.cached, build: s.build }).catch(() => {})
+    }
     const compacted = s.compacted
     const prevContext = compacted ? s.preCompactCtx : s.ctx
     if (s.prefixReady || e.usage || (!e.isAborted && e.reason !== 'error')) {

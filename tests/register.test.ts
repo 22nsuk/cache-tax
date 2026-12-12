@@ -248,6 +248,755 @@ function latch() {
   return { wait, open }
 }
 
+// The window is still in the store, but Claude Code was closed for longer than the cache lives: nothing could ping.
+describe('a restart that cut warming off', () => {
+  const AWAY = 4 * HOUR + 27 * MIN
+  const record = { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build' }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: AWAY / 1000, context_tokens: 200000, prompt_cache_likely_expired: true }
+  const price = 'The first message re-writes 200,000 tokens, about $4.00'
+  const hint = '/clear and paste a summary if you only need the conclusions.'
+  const closed = 'and none could be sent while Claude Code was closed, so the cache went cold.'
+  const pinged = `resuming cold: keepwarm's last ping went out 3h37m ago ${closed} ${price}, and pings start again after it. ${hint}`
+  const unpinged = `resuming cold: no keepwarm ping is on record since the last response 4h27m ago ${closed} ${price}, and pings start again after it. ${hint}`
+  const plain = `resuming cold. ${price}. ${hint}`
+  const cutRow = 'keepwarm 1h33m left · warming was cut off by a restart, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00'
+  const restoredStore = (ping?: unknown) => new Map<string, unknown>([['deadline:S1', START + 6 * HOUR], ...(ping ? [['warm:S1', ping] as const] : [])])
+
+  for (const [name, ping] of [
+    ['this build', record],
+    ['the build before an update', { ...record, build: '1.2.2@older-build' }],
+  ] as const) {
+    test(`a resume into a restored window says when the last ping of ${name} went out, in place of the plain line`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: restoredStore(ping) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([pinged])
+      expect(w.status.at(-1)).toBe(cutRow)
+      const card = (await $.command.run(run('cache-tax', ''))).text
+      expect(card).toMatch(/state       COLD, last request 4h27m ago/)
+      expect(card).toMatch(/keepwarm    on, 1h33m left · warming was cut off by a restart, first ping 50m after the next turn/)
+      // The note explains the loss and removes none of it: the guard still asks, and nothing is forked before a turn.
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 3h27m ago/)
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(0)
+      expect(w.logs.filter(l => /nothing to fork/.test(l))).toEqual([])
+    })
+  }
+
+  for (const [name, ping] of [
+    ['no ping on record', undefined],
+    ['only the ping of an earlier turn on record', { ...record, at: START - 70 * MIN, responseAt: START - 2 * HOUR }],
+    ['a record with no response time', { at: record.at }],
+  ] as const) {
+    test(`with ${name}, the line says none went out since the last response`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: restoredStore(ping) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([unpinged])
+      expect(w.status.at(-1)).toBe(cutRow)
+    })
+  }
+
+  test('a context under the guard size gets the line without a price', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore() })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, context_tokens: 20000 })
+    expect(w.logs).toEqual([`resuming cold: no keepwarm ping is on record since the last response 4h27m ago ${closed} Pings start again after your next message.`])
+    expect(w.status.at(-1)).toMatch(/· warming was cut off by a restart, first ping 50m after the next turn/)
+  })
+
+  test('the classic resume ahead of session.start finds the window in the store, and the row says so once it is restored', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([pinged])
+    await $.session.start(session)
+    expect(w.status.at(-1)).toBe(cutRow)
+    expect(w.logs.length).toBe(1)
+  })
+
+  test('the row above the prompt carries the note beside the cold state', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    world(on, [], { store: restoredStore(record) })
+    await $.session.start({ ...session, surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+    await $.classic.SessionStart(resume)
+    expect((await ui.find({ type: 'Text', text: /^(warm|cold|unknown|stopped)$/ }))?.text).toBe('cold')
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toMatch(/cold · keepwarm 1h33m left · warming was cut off by a restart, first ping 50m after the next turn/)
+  })
+
+  for (const [name, entries] of [
+    ['no window in the store', []],
+    ['a window that ended while Claude Code was closed', [['deadline:S1', START + 2 * HOUR]]],
+    ['always on and the old window ended', [['always', true], ['deadline:S1', START + 2 * HOUR]]],
+  ] as const) {
+    test(`with ${name}, nothing was cut off and the plain line stands`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const w = world(on, [], { store: new Map<string, unknown>(entries) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([plain])
+      expect(w.status.filter(text => /cut off/.test(text ?? ''))).toEqual([])
+    })
+  }
+
+  test('a ping on record inside the hour for another model is no restart cut-off', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const w = world(on, [], { store: restoredStore({ ...record, model: 'claude-fable-5-1[1m]' }) })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 62 * 60 })
+    expect(w.logs).toEqual([plain])
+    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+  })
+
+  test('a restart inside the hour keeps the nothing-to-fork line, and the cold row after it is the plain one', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 40 * MIN })
+    const w = world(on, [{ isAnswered: false, reason: 'nothing-to-fork' }], { store: restoredStore() })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 40 * 60, prompt_cache_likely_expired: false })
+    expect(w.logs).toEqual([])
+    await clock.advance(10 * MIN)
+    expect(w.logs.length).toBe(1)
+    expect(w.logs[0]).toMatch(/nothing to fork yet/)
+    await clock.advance(HOUR)
+    expect(w.logs.length).toBe(1)
+    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+  })
+
+  for (const stepped of [true, false]) {
+    test(`the first turn back ${stepped ? 'clears the note at its request' : 'on a host that raises no step clears the note at its end'}, and the next cold stretch is plain cold`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + AWAY })
+      const w = world(on, [{ isAnswered: false, reason: 'nothing-to-fork' }], { store: restoredStore(record) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.status.at(-1)).toBe(cutRow)
+      if (stepped) for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+      await $.turn.complete(turn({ turnId: 'back' }))
+      expect(w.status.at(-1)).toMatch(/left · ping in 50m · /)
+      // No ping lands, so an hour on the cache is cold again, this time with Claude Code open all along.
+      await clock.advance(61 * MIN)
+      expect(w.forks.length).toBe(1)
+      expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    })
+  }
+
+  test('/keepwarm off drops the note, and a window armed afterwards is plain cold', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.status.at(-1)).toBe(cutRow)
+    await $.command.run(run('keepwarm', 'off'))
+    expect(w.status.at(-1)).toBe(undefined)
+    await $.command.run(run('keepwarm', '3h'))
+    expect(w.status.at(-1)).toBe('keepwarm 3h00m left · cold now, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00')
+  })
+
+  test('an in-process resume afterwards starts from the plain line, whatever window it carries', async ($, on) => {
+    const clock = mock.clock(on, { now: START + AWAY })
+    let sid = 'S1'
+    const w = world(on, [], { store: restoredStore(record), sid: () => sid })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([pinged])
+    await clock.advance(10 * MIN)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ ...resume, session_id: 'S2', seconds_since_last_response: 7200 })
+    expect(w.logs).toEqual([pinged, plain])
+    expect(w.status.at(-1)).toBe('keepwarm 1h23m left · cold now, first ping 50m after the next turn · 200k tokens · 1h rewrite up to $4.00')
+  })
+
+  test('a classic resume that arrives after the first request back finds nothing restored', async ($, on) => {
+    mock.clock(on, { now: START + AWAY })
+    const w = world(on, [], { store: restoredStore(record) })
+    await $.session.start(session)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([plain])
+    expect(w.status.filter(text => /cut off/.test(text ?? ''))).toEqual([])
+  })
+
+  test('/clear and an in-process resume reset what the restart left', () => {
+    const s = freshState()
+    expect(s.restored).toBe(null)
+    s.restored = true
+    s.cutOff = true
+    resetForClear(s)
+    expect(s.restored).toBe(false)
+    expect(s.cutOff).toBe(false)
+  })
+
+  for (const event of ['off', 'clear'] as const) {
+    test(`${event === 'off' ? 'a /keepwarm off' : 'a /clear'} while the resume is still reading the store leaves no line and no note`, async ($, on) => {
+      mock.clock(on, { now: START + AWAY })
+      const entered = latch(), release = latch()
+      const w = world(on, [], { store: restoredStore(record), storeGate: async (op, key) => {
+        if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const resuming = $.classic.SessionStart(resume)
+      await entered.wait
+      if (event === 'off') await $.command.run(run('keepwarm', 'off'))
+      else await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      release.open()
+      await resuming
+      expect(w.logs).toEqual([])
+      if (event === 'clear') {
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+        return
+      }
+      // The clock the resume seeded stays: the guard still asks, and a window armed now is cold, not cut off.
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 3h27m ago/)
+      await $.command.run(run('keepwarm', '3h'))
+      expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    })
+  }
+})
+
+// The record names the build that sent the ping. Across an update it vouches for the cache only once that very pair of
+// builds has been seen to keep the request prefix, which the first response after such a resume shows.
+describe('a warm ping across a Claude Code update', () => {
+  const OLDER = '1.2.2@older-build'
+  const THIS = '1.2.3@test-build'
+  const record = { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: OLDER }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 62 * 60, context_tokens: 200000, prompt_cache_likely_expired: true }
+  const price = 'The first message re-writes 200,000 tokens, about $4.00'
+  const hint = '/clear and paste a summary if you only need the conclusions.'
+  const hedged = `resuming cold. ${price}. A keepwarm ping went out 12m ago under another Claude Code build, so the cache may still be warm if the update left the request prefix unchanged, and this estimate may be too high. ${hint}`
+  const kept = usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 500 })
+  const broke = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+  const stored = (pairs?: unknown, ping: unknown = record) => new Map<string, unknown>([['warm:S1', ping], ['deadline:S1', START + 3 * HOUR], ...(pairs === undefined ? [] : [['carried', pairs] as const])])
+  // The first request back and its turn; a refused send is sent again, as a person would.
+  const back = async ($: Parameters<TestBody>[0], u: TurnUsage) => {
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: u }))
+  }
+
+  test('with nothing seen of the pair the guard still asks, and the one resume line says the estimate may be too high', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored()
+    const w = world(on, [], { store })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([hedged])
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       COLD, last request 1h02m ago/)
+    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 2m ago/)
+    expect(store.has('carried')).toBe(false)
+  })
+
+  test('a first response that reads the context from the cache records the pair', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored()
+    const w = world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, kept)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+    expect(w.logs.at(-1)).toMatch(/^No cold rewrite was detected in the reported usage/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
+  })
+
+  test('a pair seen to keep the prefix restores the ping across the update, with no line and no question', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let writes = 0
+    const store = stored([[OLDER, THIS]])
+    const w = world(on, [], { store, steps: [kept], storeGate: async (op, key) => { if (op !== 'get' && key === 'carried') writes++ } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([])
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left (estimated from the last warm ping before restart)')
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+    await back($, kept)
+    // The store already says what this response showed.
+    expect(writes).toBe(0)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('only this very pair counts: the builds the other way round, or either with another, are nothing seen', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const w = world(on, [], { store: stored([[THIS, OLDER], [OLDER, '1.2.4@newer-build'], ['1.2.1@oldest-build', THIS]]) })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([hedged])
+    expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 2m ago/)
+  })
+
+  for (const [name, pairs] of [
+    ['a word', 'yes'],
+    ['a pair of one', [[OLDER]]],
+    ['a record', { [OLDER]: THIS }],
+  ] as const) {
+    test(`${name} stored where the pairs belong is nothing seen`, async ($, on) => {
+      mock.clock(on, { now: START + 62 * MIN })
+      const w = world(on, [], { store: stored(pairs) })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([hedged])
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 2m ago/)
+    })
+  }
+
+  test('a pair relied on goes when the first response re-writes the context, and the cold write is scored', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const other = ['1.2.0@a', '1.2.1@b']
+    const store = stored([[OLDER, THIS], other])
+    const w = world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+    await back($, broke)
+    expect(store.get('carried')).toEqual([other])
+    expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid \(\$4\.00\)/)
+  })
+
+  test('the last pair to go takes the stored list with it', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored([[OLDER, THIS]])
+    world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, broke)
+    expect(store.has('carried')).toBe(false)
+  })
+
+  for (const [name, u] of [
+    ['re-writes the context', broke],
+    ['reads under half of it and writes nothing', usage({ cache_read_input_tokens: 60000, cache_creation_input_tokens: 0 })],
+    ['reports no cache tokens', usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })],
+  ] as const) {
+    test(`a first response that ${name} records no pair`, async ($, on) => {
+      mock.clock(on, { now: START + 62 * MIN })
+      const store = stored()
+      world(on, [], { store, steps: [u] })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      await back($, u)
+      expect(store.has('carried')).toBe(false)
+    })
+  }
+
+  for (const relied of [false, true]) {
+    test(`a first request after the other build's ping is an hour old proves nothing${relied ? ' against a pair relied on' : ''}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 62 * MIN })
+      const store = stored(relied ? [[OLDER, THIS]] : undefined)
+      const u = relied ? broke : kept
+      world(on, [], { store, steps: [u] })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      await clock.advance(49 * MIN)
+      await back($, u)
+      expect(store.get('carried')).toEqual(relied ? [[OLDER, THIS]] : undefined)
+    })
+  }
+
+  test('only the first request back is read: a later one that re-writes the context leaves the pair relied on', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored([[OLDER, THIS]])
+    world(on, [], { store, steps: [kept, broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, kept)
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 5 })) void c
+    await $.turn.complete(turn({ turnId: 'next', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a host that raises no step gives no per-request receipt, so nothing is recorded', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored()
+    world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await $.turn.complete(turn({ usage: kept }))
+    // The next turn's request is not the first one back, however warm it reads.
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 5 })) void c
+    expect(store.has('carried')).toBe(false)
+  })
+
+  test('the list keeps the eight pairs seen last', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const older = Array.from({ length: 8 }, (_, n) => [`1.1.${n}@a`, `1.1.${n + 1}@a`])
+    const store = stored(older)
+    world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, kept)
+    expect(store.get('carried')).toEqual([...older.slice(1), [OLDER, THIS]])
+  })
+
+  test('a host that calls the cache expired inside the hour keeps its own line, not the one about another build', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const w = world(on, [], { store: stored(undefined, { ...record, at: START + 30 * MIN }) })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 40 * 60 })
+    expect(w.logs).toEqual([`resuming cold. ${price}. ${hint}`])
+  })
+
+  test('/clear takes the pair off trial: the next conversation\'s first request proves nothing', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let sid = 'S1'
+    const store = stored()
+    // The new conversation's prefix is read from the cache, as a shared system prompt can be.
+    const fresh = usage({ cache_read_input_tokens: 20000, cache_creation_input_tokens: 0 })
+    world(on, [], { store, sid: () => sid, live: { tokens: 20000 }, steps: [fresh] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear' })
+    for await (const c of $.turn.step({ turnId: 'new', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+    await $.turn.complete(turn({ turnId: 'new', usage: fresh }))
+    expect(store.has('carried')).toBe(false)
+  })
+
+  test('a ping for another model is not on trial, whatever the builds', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored([[OLDER, THIS]], { ...record, model: 'claude-fable-5-1[1m]' })
+    const w = world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect(w.logs).toEqual([`resuming cold. ${price}. ${hint}`])
+    await back($, kept)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model switched before the first send takes the pair off trial: the re-write is the model\'s', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let model = record.model
+    const store = stored([[OLDER, THIS]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model += '[1m]'
+    expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+    await back($, broke)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a slash command that starts the first turn after a model switch settles nothing either', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let model = record.model
+    const store = stored([[OLDER, THIS]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model += '[1m]'
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1[1m]', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a restart inside the hour puts the pair on trial without a line, and a warm first response records it', async ($, on) => {
+    mock.clock(on, { now: START + 55 * MIN })
+    const store = stored()
+    const w = world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 55 * 60, prompt_cache_likely_expired: false })
+    expect(w.logs).toEqual([])
+    await back($, kept)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  for (const op of ['get', 'set'] as const) {
+    test(`a failed ${op === 'get' ? 'read' : 'write'} of the pairs breaks neither the guard nor the turn`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 62 * MIN })
+      const store = stored()
+      const w = world(on, [warm], { store, steps: [kept], storeGate: async (o, key) => {
+        if (o === op && key === 'carried') throw new Error('pairs unavailable')
+      } })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([hedged])
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold 2m ago/)
+      await back($, kept)
+      expect(store.has('carried')).toBe(false)
+      // Warming goes on from the turn as ever.
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+    })
+  }
+
+  for (const event of ['off', 'clear'] as const) {
+    test(`${event === 'off' ? 'a /keepwarm off' : 'a /clear'} while the pairs are still being read restores nothing, and a send meanwhile is guarded`, async ($, on) => {
+      mock.clock(on, { now: START + 62 * MIN })
+      const entered = latch(), release = latch()
+      const store = stored([[OLDER, THIS]])
+      const w = world(on, [], { store, steps: [broke], storeGate: async (op, key) => {
+        if (op === 'get' && key === 'carried') { entered.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const resuming = $.classic.SessionStart(resume)
+      await entered.wait
+      // The guard was seeded from the real response before the read began.
+      const send = await $.prompt.submit(prompt('continue'))
+      if (event === 'off') await $.command.run(run('keepwarm', 'off'))
+      else await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      release.open()
+      await resuming
+      expect(send.drop).toMatch(/went cold 2m ago/)
+      expect(w.logs).toEqual([])
+      const card = (await $.command.run(run('cache-tax', ''))).text
+      expect(card).toMatch(event === 'off' ? /state       COLD, last request 1h02m ago/ : /state       no request yet this session/)
+      // Nothing was relied on, so a re-write on the next request takes no pair away.
+      for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+      expect(store.get('carried')).toEqual([[OLDER, THIS]])
+    })
+  }
+
+  test('the first step back returns while the pairs are still being read, and the pair is stored behind it', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = stored()
+    const entered = latch(), release = latch()
+    let held = false
+    world(on, [], { store, steps: [kept], storeGate: async (op, key) => {
+      if (held && op === 'get' && key === 'carried') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    held = true
+    let done = false
+    const stepping = (async () => {
+      for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+      done = true
+    })()
+    await entered.wait
+    for (let i = 0; i < 200 && !done; i++) await Promise.resolve()
+    expect(done).toBe(true)
+    expect(store.has('carried')).toBe(false)
+    release.open()
+    await stepping
+    await $.turn.complete(turn({ turnId: 'back', usage: kept }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+})
+
+describe('the last request across a Claude Code update', () => {
+  const OLDER = '1.2.2@older-build'
+  const THIS = '1.2.3@test-build'
+  const kept = usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 500 })
+  const broke = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+  const other = ['1.2.0@a', '1.2.1@b']
+  // The older build's last request went out two minutes before the response it answered with, at START; an update
+  // closed Claude Code before any ping, and the conversation is resumed forty minutes after that response.
+  const sent = { at: START - 2 * MIN, responseAt: START, cached: 200000, build: OLDER }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 40 * 60, context_tokens: 200000, prompt_cache_likely_expired: false }
+  // The first request back and its turn; a refused send is sent again, as a person would.
+  const back = async ($: Parameters<TestBody>[0], u: TurnUsage) => {
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: u }))
+  }
+
+  test('a turn stores which build sent its last main request, when, and what that request left cached', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const agent = usage({ cache_read_input_tokens: 9000, cache_creation_input_tokens: 100 })
+    world(on, [], { store, version: { version: '1.2.2', builtAt: 'older-build' }, steps: [usage({ cache_read_input_tokens: 150000 }), kept, agent], stepGate: () => clock.advance(MIN) })
+    await $.session.start(session)
+    expect((await $.prompt.submit(prompt('go'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 't', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+    for await (const c of $.turn.step({ turnId: 't', index: 1, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    // A subagent's request is not the conversation's.
+    for await (const c of $.turn.step({ turnId: 't', index: 0, agentId: 'a1', model: 'claude-fable-5-1', messageCount: 1 })) void c
+    await $.turn.complete(turn({ turnId: 't', usage: kept }))
+    expect(store.get('built:S1')).toEqual({ at: START + MIN, responseAt: START + 3 * MIN, cached: 200500, build: OLDER })
+  })
+
+  for (const [name, entries] of [
+    ['no warm ping on record', []],
+    ['a warm ping of an earlier break on record', [['warm:S1', { at: START - 70 * MIN, responseAt: START - 2 * HOUR, model: 'claude-fable-5-1', build: OLDER }]]],
+  ] as const) {
+    test(`with ${name}, a return inside the hour under a new build that reads what the last request cached records the pair`, async ($, on) => {
+      mock.clock(on, { now: START + 40 * MIN })
+      const store = new Map<string, unknown>([['deadline:S1', START + 3 * HOUR], ['built:S1', sent], ...entries])
+      const w = world(on, [], { store, steps: [kept] })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs).toEqual([])
+      expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+      await back($, kept)
+      expect(store.get('carried')).toEqual([[OLDER, THIS]])
+      expect(store.get('built:S1')).toEqual({ at: START + 40 * MIN, responseAt: START + 40 * MIN, cached: 200500, build: THIS })
+    })
+  }
+
+  test('a return inside the hour that re-writes what the last request cached takes the pair off the list', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS], other]]])
+    world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, broke)
+    expect(store.get('carried')).toEqual([other])
+  })
+
+  test('a ping of the older build goes on trial ahead of the last request: inside the hour itself, it settles a pair the request no longer can', async ($, on) => {
+    // The ping at minute 50 is twenty minutes old at the return; the request behind the response, seventy-two.
+    mock.clock(on, { now: START + 70 * MIN })
+    const store = new Map<string, unknown>([
+      ['deadline:S1', START + 3 * HOUR],
+      ['warm:S1', { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: OLDER }],
+      ['built:S1', sent],
+    ])
+    world(on, [], { store, steps: [kept] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, seconds_since_last_response: 70 * 60, prompt_cache_likely_expired: true })
+    await back($, kept)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a pair the list already holds is not written again when the return reads the cache', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let writes = 0
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [kept], storeGate: async (op, key) => { if (op !== 'get' && key === 'carried') writes++ } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    await back($, kept)
+    expect(writes).toBe(0)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  for (const [name, record, wait] of [
+    ['the record of an earlier response', { ...sent, at: START - 12 * MIN, responseAt: START - 10 * MIN }, 0],
+    ['a record of this very build', { ...sent, build: THIS }, 0],
+    ['a last request more than an hour before the return', { ...sent, at: START - 25 * MIN }, 0],
+    ['a first request back after the hour has passed', sent, 25 * MIN],
+    ['a record with nothing cached', { ...sent, cached: 0 }, 0],
+    ['a record sent after its own response', { ...sent, at: START + MIN }, 0],
+    ['a record without its build', { at: sent.at, responseAt: sent.responseAt, cached: sent.cached }, 0],
+    ['a word', 'yes', 0],
+  ] as const) {
+    for (const held of [true, false]) {
+      test(`${name} settles nothing: ${held ? 'a pair held stays through a re-write' : 'a read of the cache stores no pair'}`, async ($, on) => {
+        const clock = mock.clock(on, { now: START + 40 * MIN })
+        const store = new Map<string, unknown>([['built:S1', record], ...(held ? [['carried', [[OLDER, THIS]]] as const] : [])])
+        const u = held ? broke : kept
+        world(on, [], { store, steps: [u] })
+        await $.session.start(session)
+        await $.classic.SessionStart(resume)
+        if (wait) await clock.advance(wait)
+        await back($, u)
+        expect(store.get('carried')).toEqual(held ? [[OLDER, THIS]] : undefined)
+      })
+    }
+  }
+
+  test('what the last request cached is the measure, not the resumed context: a long last answer is no re-write', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    // The resumed context counts the last answer's 30,000 tokens, which that request could not have cached.
+    const store = new Map<string, unknown>([['built:S1', sent]])
+    const u = usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 31000 })
+    world(on, [], { store, steps: [u] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, context_tokens: 230000 })
+    await back($, u)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a resume that names another model puts nothing on trial, even for a first turn a slash command starts', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...resume, model: 'claude-opus-5-5' })
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model switched before the first send back puts nothing on trial: its re-write is the model\'s doing', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let model = 'claude-fable-5-1'
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model = 'claude-opus-5-5'
+    await back($, broke)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model switched before a slash command that starts the first turn back puts nothing on trial either', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let model = 'claude-fable-5-1'
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, model: () => model, steps: [broke] })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    model = 'claude-opus-5-5'
+    expect((await $.prompt.submit(prompt('/review'))).drop).toBe(undefined)
+    for await (const c of $.turn.step({ turnId: 'back', index: 0, model: 'claude-opus-5-5', messageCount: 3 })) void c
+    await $.turn.complete(turn({ turnId: 'back', usage: broke }))
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+  })
+
+  test('a model lookup that fails at the first step back settles nothing, and the step goes on', async ($, on) => {
+    mock.clock(on, { now: START + 40 * MIN })
+    let failing = false
+    const store = new Map<string, unknown>([['built:S1', sent], ['carried', [[OLDER, THIS]]]])
+    world(on, [], { store, steps: [broke], modelGate: async () => { if (failing) throw new Error('model down') } })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    failing = true
+    await back($, broke)
+    expect(store.get('carried')).toEqual([[OLDER, THIS]])
+    expect(store.get('built:S1')).toEqual({ at: START + 40 * MIN, responseAt: START + 40 * MIN, cached: 200000, build: THIS })
+  })
+
+  for (const [name, end] of [
+    ['/clear', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ source: 'clear' })
+    }],
+    ['an in-process resume', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S2' } })
+    }],
+    ['a compaction', async ($: Parameters<TestBody>[0]) => {
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    }],
+  ] as const) {
+    test(`${name} forgets the last request: the cache holds another prefix now`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      world(on, [], { store, steps: [kept] })
+      await $.session.start(session)
+      for await (const c of $.turn.step({ turnId: 't', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+      await $.turn.complete(turn({ turnId: 't', usage: kept }))
+      expect(store.has('built:S1')).toBe(true)
+      await end($)
+      expect(store.has('built:S1')).toBe(false)
+    })
+  }
+
+  test('at start, every other session\'s last request an hour old goes, unreadable ones too, and nothing waits on it', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([
+      ['built:old', { ...sent, at: START - HOUR }],
+      ['built:fresh', { ...sent, at: START - HOUR + MIN }],
+      ['built:junk', 'yes'],
+      ['built:S1', { ...sent, at: START - 3 * HOUR }],
+      ['deadline:other', START - MIN],
+    ])
+    const release = latch()
+    world(on, [], { store, storeGate: async (op, key) => { if (op === 'get' && key === 'built:old') await release.wait } })
+    await $.session.start(session)
+    expect(store.has('built:old')).toBe(true)
+    release.open()
+    for (let i = 0; i < 200 && store.has('built:old'); i++) await Promise.resolve()
+    expect([...store.keys()].sort()).toEqual(['built:S1', 'built:fresh', 'deadline:other'])
+  })
+})
+
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
     mock.clock(on, { now: START })
@@ -4739,6 +5488,45 @@ describe('display option', () => {
   })
 })
 
+describe('a pause stored under smart, while Auto keepwarm is set to something else', () => {
+  // A /keepwarm off under smart stored this pause; the option was then changed. The option is fixed for each test, so the
+  // first two tests run on this one store, in order, as two processes would.
+  const handed = new Map<string, unknown>([['paused:S1', true]])
+
+  test('an arming /keepwarm under Auto keepwarm on takes the stored pause off', { options: { autoWarm: 'on' } }, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { store: handed })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1h'))
+    expect(handed.has('paused:S1')).toBe(false)
+  })
+
+  test('back under smart, a restart that resumes the conversation arms smart again', { options: { autoWarm: 'smart' } }, async ($, on) => {
+    mock.clock(on, { now: START + 2 * HOUR })
+    const w = world(on, [warm], { store: handed })
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  for (const autoWarm of ['on', 'off'] as const) {
+    test(`under Auto keepwarm ${autoWarm}, an arming /keepwarm takes a stored pause off and /keepwarm off stores none`, { options: { autoWarm } }, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['paused:S1', true]])
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(store.get('paused:S1')).toBe(true)
+      await $.command.run(run('keepwarm', 'always'))
+      expect(store.has('paused:S1')).toBe(false)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(store.has('paused:S1')).toBe(false)
+    })
+  }
+})
+
 describe('smart Auto keepwarm', () => {
   // 200,502 tokens on Fable 5.1: a $4.01 rewrite and a $0.05 read. The default Ping floor of 2 makes a $2.01 budget, 40
   // reads, so 39 pings stay under it: a window of 39 periods and half of one more, 32h55m.
@@ -4926,6 +5714,223 @@ describe('smart Auto keepwarm', () => {
     expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
   })
 
+  test('/keepwarm off stores the pause under the conversation; status leaves it, an arming /keepwarm takes it off', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, warms(1), { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', 'off'))
+    expect(store.get('paused:S1')).toBe(true)
+    await $.command.run(run('keepwarm', 'status'))
+    expect(store.get('paused:S1')).toBe(true)
+    await $.command.run(run('keepwarm', '1h'))
+    expect(store.has('paused:S1')).toBe(false)
+    await $.command.run(run('keepwarm', 'off'))
+    await $.command.run(run('keepwarm', 'always'))
+    expect(store.has('paused:S1')).toBe(false)
+  })
+
+  test('a restart that resumes the conversation keeps smart paused: the first turn back arms nothing, says nothing', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 2 * HOUR })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const w = world(on, warms(2), { store })
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect(w.logs.filter(line => /^smart keepwarm is on/.test(line))).toEqual([])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nsmart       paused in this session by /keepwarm off; the next arming /keepwarm resumes it')
+    await $.command.run(run('keepwarm', '1h'))
+    expect(store.has('paused:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  test('the CLI\'s classic resume before session.start leaves the stored pause for the start to read', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 2 * HOUR })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const w = world(on, warms(2), { store })
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    await $.session.start(session)
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    expect(store.get('paused:S1')).toBe(true)
+  })
+
+  for (const [name, value, fail] of [['a word', 'yes', false], ['a failed read', true, true]] as const) {
+    test(`${name} where the pause belongs pauses nothing`, smart, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['paused:S1', value]])
+      const w = world(on, warms(1), { store, storeGate: async (op, key) => { if (fail && op === 'get' && key === 'paused:S1') throw new Error('store down') } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    })
+  }
+
+  test('an arming /keepwarm while the start still reads the pause wins over it', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'paused:S1') { entered.open(); await release.wait }
+    } })
+    const starting = $.session.start(session)
+    await entered.wait
+    await $.command.run(run('keepwarm', '1h'))
+    release.open()
+    await starting
+    expect(store.has('paused:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  for (const [name, end] of [
+    ['/clear', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ source: 'clear' })
+    }],
+    ['an in-process resume', async ($: Parameters<TestBody>[0]) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S2' } })
+      await $.classic.SessionStart({ session_id: 'S2', source: 'resume' })
+    }],
+  ] as const) {
+    test(`${name} hands the process's pause on to the next conversation, and its absence to one with no pause of its own`, smart, async ($, on) => {
+      mock.clock(on, { now: START })
+      let sid = 'S1'
+      const store = new Map<string, unknown>()
+      world(on, [], { store, sid: () => sid })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', 'off'))
+      sid = 'S2'
+      await end($)
+      expect(store.has('paused:S1')).toBe(false)
+      expect(store.get('paused:S2')).toBe(true)
+      // Unpaused again, the process hands on no pause, and S3 has none of its own.
+      await $.command.run(run('keepwarm', '1h'))
+      sid = 'S3'
+      await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S3' } })
+      await $.classic.SessionStart({ session_id: 'S3', source: 'resume' })
+      expect([...store.keys()].filter(key => key.startsWith('paused:'))).toEqual([])
+      expect((await $.command.run(run('keepwarm', 'status'))).text).not.toMatch(/paused/)
+      // Back in S1, which a process that has since ended paused: an in-process resume keeps that pause too.
+      store.set('paused:S1', true)
+      sid = 'S1'
+      await $.session.end({ reason: 'resume', sessionId: 'S3', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
+      expect([...store.keys()].filter(key => key.startsWith('paused:'))).toEqual(['paused:S1'])
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/\nsmart       paused in this session by \/keepwarm off/)
+    })
+  }
+
+  test('a new process that opens a paused conversation with an in-process resume keeps it paused: the first turn back arms nothing, says nothing', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 2 * HOUR })
+    let sid = 'S0'
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const w = world(on, warms(3), { store, sid: () => sid })
+    await $.session.start(session)
+    sid = 'S1'
+    await $.session.end({ reason: 'resume', sessionId: 'S0', resume: { id: 'S1' } })
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
+    if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    expect(store.get('paused:S1')).toBe(true)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect(w.logs.filter(line => /^smart keepwarm is on/.test(line))).toEqual([])
+    await $.command.run(run('keepwarm', '1h'))
+    expect(store.has('paused:S1')).toBe(false)
+  })
+
+  for (const [name, arm, carried] of [
+    ["smart's own window from the conversation that ended is closed", async ($: Parameters<TestBody>[0]) => { await $.turn.complete(turn()) }, false],
+    ['a window armed by hand is carried as before', async ($: Parameters<TestBody>[0]) => { await $.command.run(run('keepwarm', '2h')) }, true],
+  ] as const) {
+    test(`resumed in-process into a conversation paused in an earlier process, ${name}`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let sid = 'S0'
+      const store = new Map<string, unknown>([['paused:S1', true]])
+      const w = world(on, warms(3), { store, sid: () => sid })
+      await $.session.start(session)
+      await arm($)
+      expect(store.has('deadline:S0')).toBe(true)
+      sid = 'S1'
+      await $.session.end({ reason: 'resume', sessionId: 'S0', resume: { id: 'S1' } })
+      // S1's cache was touched just now, so a window carried into it has something to ping.
+      await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 0, context_tokens: 200000 })
+      expect(store.has('deadline:S1')).toBe(carried)
+      expect(store.has('smart:S1')).toBe(false)
+      await clock.advance(HOUR)
+      expect(w.forks.length).toBe(carried ? 1 : 0)
+      expect(store.get('paused:S1')).toBe(true)
+    })
+  }
+
+  test('an arming /keepwarm while an in-process resume reads the pause wins over it', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S0'
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'paused:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    sid = 'S1'
+    await $.session.end({ reason: 'resume', sessionId: 'S0', resume: { id: 'S1' } })
+    const resuming = $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
+    await entered.wait
+    await $.command.run(run('keepwarm', '1h'))
+    release.open()
+    await resuming
+    expect(store.has('paused:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+  })
+
+  test('a turn that opens smart\'s window while an in-process resume reads the pause wins over it, as at session.start', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S0'
+    const store = new Map<string, unknown>([['paused:S1', true]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'paused:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    sid = 'S1'
+    await $.session.end({ reason: 'resume', sessionId: 'S0', resume: { id: 'S1' } })
+    const resuming = $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
+    await entered.wait
+    await $.turn.complete(turn())
+    release.open()
+    await resuming
+    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).not.toMatch(/paused/)
+  })
+
+  for (const [name, value, fail] of [['a word', 'yes', false], ['a failed read', true, true]] as const) {
+    test(`${name} where an in-process resume looks for the pause pauses nothing, and the window still moves to the new id`, smart, async ($, on) => {
+      mock.clock(on, { now: START })
+      let sid = 'S0'
+      const store = new Map<string, unknown>([['paused:S1', value]])
+      const w = world(on, warms(1), { store, sid: () => sid, storeGate: async (op, key) => { if (fail && op === 'get' && key === 'paused:S1') throw new Error('store down') } })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '2h'))
+      sid = 'S1'
+      await $.session.end({ reason: 'resume', sessionId: 'S0', resume: { id: 'S1' } })
+      await $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
+      expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
+      await $.turn.complete(turn())
+      expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    })
+  }
+
   test('a longer window armed by hand stays', smart, async ($, on) => {
     mock.clock(on, { now: START })
     const w = world(on, [])
@@ -4953,6 +5958,116 @@ describe('smart Auto keepwarm', () => {
     expect(await read()).toMatchObject({ autoWarm: true, autoWarmMode: 'smart', keepwarm: 'off' })
     await $.turn.complete(turn())
     expect(await read()).toMatchObject({ keepwarm: 'on', leftMs: 32 * HOUR + 55 * MIN })
+  })
+
+  test("its window stores whose it is, and a window armed by hand or an off takes that off the store", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(store.get('deadline:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    await $.command.run(run('keepwarm', '48h'))
+    expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
+    expect(store.has('smart:S1')).toBe(false)
+    // Smart's 32h55m is shorter than the 48 hours armed by hand, so the window is not handed back.
+    await $.turn.complete(turn())
+    expect(store.has('smart:S1')).toBe(false)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    await $.command.run(run('keepwarm', 'off'))
+    // Only the pause is left, for a restart that resumes this conversation.
+    expect([...store.keys()]).toEqual(['paused:S1'])
+  })
+
+  test("a window restored after a restart is still smart's own, so the first turn back sizes it again", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    const w = world(on, [], { store, live: { tokens: 30000 } })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 30h00m left · waiting for the first turn\n(.*\n)?window      smart keepwarm's, sized again after each turn/)
+    expect(store.get('smart:S1')).toBe(deadline)
+    await $.turn.complete(turn())
+    expect(w.logs).toContain('smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.')
+    expect([...store.keys()]).toEqual([])
+  })
+
+  test('a restored window whose stored ownership names another deadline counts as armed by hand', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START + 30 * HOUR], ['smart:S1', START + 29 * HOUR]])
+    const w = world(on, [], { store, live: { tokens: 30000 } })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/\nwindow      armed by hand; a turn hands it to smart keepwarm once smart's is longer/)
+    expect(store.has('smart:S1')).toBe(false)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 30h00m left/)
+    expect(w.logs.filter(line => /closed its window/.test(line))).toEqual([])
+    expect(store.get('deadline:S1')).toBe(START + 30 * HOUR)
+  })
+
+  test('with Auto keepwarm no longer smart at the restart, the restored window counts as armed by hand and its stored ownership goes', async ($, on) => {
+    mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm 30h00m left · waiting for the first turn')
+    expect([...store.keys()]).toEqual(['deadline:S1'])
+  })
+
+  test('ownership moves to the new id with a window carried through an in-process resume', smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = new Map<string, unknown>()
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect([...store.keys()].sort()).toEqual(['deadline:S1', 'smart:S1'])
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 0, context_tokens: 200502 })
+    expect([...store.keys()].sort()).toEqual(['deadline:S2', 'smart:S2'])
+    expect(store.get('smart:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('deadline:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+  })
+
+  test("a dead window's stored ownership goes at start even when the read of it fails", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START - MIN], ['smart:S1', START - MIN]])
+    world(on, [], { store, storeGate: async (op, key) => { if (op === 'get' && key === 'smart:S1') throw new Error('unreadable') } })
+    await $.session.start(session)
+    expect([...store.keys()]).toEqual([])
+  })
+
+  test("this session's own ended window is cleared on start, its stored ownership with it", smart, async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['deadline:S1', START - MIN], ['smart:S1', START - MIN], ['smart:other', START + HOUR]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect([...store.keys()]).toEqual(['smart:other'])
+  })
+
+  test('a /keepwarm off while the stored ownership is still being read at start is not undone by the restore', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const deadline = START + 30 * HOUR
+    const store = new Map<string, unknown>([['deadline:S1', deadline], ['smart:S1', deadline]])
+    const entered = latch(), release = latch()
+    const w = world(on, warms(1), { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'smart:S1') { entered.open(); await release.wait }
+    } })
+    const starting = $.session.start(session)
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off; smart keepwarm waits for your next /keepwarm in this session')
+    release.open()
+    await starting
+    expect([...store.keys()]).toEqual(['paused:S1'])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
   })
 })
 
