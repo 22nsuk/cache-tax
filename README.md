@@ -17,7 +17,7 @@ A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After r
 
 ## About this fork
 
-This is [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax), a fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). It takes what it needs from upstream instead of tracking it wholesale. Upstream 2.5.1 is merged; the fork's own version is 2.5.3. This README describes the fork, so it differs from upstream's wherever the mod does.
+This is [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax), a fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). It takes what it needs from upstream instead of tracking it wholesale. Upstream 2.5.1 is merged; the fork's own version is the one in [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json), raised by each change to what the mod does. This README describes the fork, so it differs from upstream's wherever the mod does.
 
 What the fork adds:
 
@@ -28,7 +28,7 @@ What the fork leaves out:
 
 - **Upstream's guard limits.** Upstream 2.5.1 has `/cache-tax guard limits`, which on a subscription judges a cold send by the plan windows Claude Code reports and by a dollar ceiling, with a `no-fable` form for Fable and Mythos models. The fork has none of it: the command, its line on the card, the `guardLimits` field of `$.cacheTax.status()`, its README and site text and its tests are removed, and a limits record that upstream's release stored reads as the default guard. The cold-send fixes that came in the same upstream change are kept, and tested without limits: the stored guard mode is read again before a cold send and before the card, so one setting applies in every pane; a prompt whose conversation changed during the guard's reads is not sent; a refusal's single resend is used up before the allow rules and claimed in memory; and a failed refusal read or model lookup is guarded.
 
-As of 2026-12-12, no pull request has been sent upstream from this fork.
+Pull requests this fork sends upstream are listed under [author:22nsuk in upstream's pull requests](https://github.com/karanb192/cache-tax/pulls?q=is%3Apr+author%3A22nsuk).
 
 ### Installing the fork
 
@@ -54,12 +54,14 @@ claude plugin marketplace add <folder>
 claude plugin install cache-tax@my-marketplace
 ```
 
-To update, refresh the marketplace and then the plugin; the update applies after Claude Code restarts:
+To update, refresh the marketplace, then update the plugin:
 
 ```sh
 claude plugin marketplace update my-marketplace
 claude plugin update cache-tax@my-marketplace
 ```
+
+The new version loads in your next session, or after `/reload-plugins` in a running one ([plugin update](https://code.claude.com/docs/en/plugins/cli-reference#plugin-update)). An installed copy is replaced only when the version in `.claude-plugin/plugin.json` changes ([versions and updates](https://code.claude.com/docs/en/plugins/loading#versions-and-updates)), which is why each change to what the mod does raises it; a commit that leaves the version as it was is not picked up.
 
 ## Install
 
