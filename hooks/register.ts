@@ -48,7 +48,7 @@ const LONG_PROMPT_TOKENS = 100000
 
 type Price = [number, number, number]
 
-// $ per million tokens, [cache read, 1h cache write, output], list prices November 2026.
+// $ per million tokens, [cache read, 1h cache write, output], list prices December 2026.
 // A model is priced only when its id, less the spellings familyOf() strips, is one of these keys: a version this
 // table does not list gets no price, never the row of an older one.
 const OPUS_4_5: Price = [0.5, 10, 25]
@@ -62,6 +62,7 @@ const PRICES: Record<string, Price> = {
   'mythos-5-1': [0.25, 20, 50],
   'fable-5': [1, 20, 50],
   'mythos-5': [1, 20, 50],
+  'opus-5-6': [0.2, 8, 20],
   'opus-5-5': [0.2, 8, 20],
   'opus-5': [0.5, 10, 25],
   'opus-4-8': OPUS_4_5,
@@ -71,6 +72,7 @@ const PRICES: Record<string, Price> = {
   'opus-4-1': OPUS_4,
   'opus-4-0': OPUS_4,
   'opus-4': OPUS_4,
+  'sonnet-5-6': [0.1, 4, 10],
   'sonnet-5-5': [0.1, 4, 10],
   'sonnet-5': [0.2, 4, 10],
   'sonnet-4-6': SONNET_4,
