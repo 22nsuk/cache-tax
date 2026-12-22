@@ -1,7 +1,7 @@
 {
   "name": "cache-tax",
-  "version": "2.5.4",
-  "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+.",
+  "version": "2.7.1",
+  "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+; a five-minute cache is followed from 2.1.337.",
   "author": {
     "name": "Karan Bansal",
     "url": "https://karanbansal.in/"
@@ -53,6 +53,12 @@
         "status"
       ],
       "default": "band"
+    },
+    "prices": {
+      "type": "string",
+      "title": "Prices",
+      "description": "Your own price rows as JSON: model to [cache read, 1h cache write, output] in dollars per million tokens, such as {\"fable-5-3\": [0.2, 16, 40]}. A row replaces the built-in one for that model, or adds a model the table does not list. Empty (the default) uses the built-in list prices.",
+      "default": ""
     }
   },
   "types": "./types/index.d.ts"
