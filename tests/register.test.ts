@@ -3275,7 +3275,7 @@ describe('keepwarm input', () => {
       const before = [...store]
       writes.length = 0
       const reply = await $.command.run(run('keepwarm', args))
-      expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other words; keepwarm is unchanged'
+      expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other word than others; keepwarm is unchanged'
         : args.startsWith('status ') ? 'status takes no other words; keepwarm is unchanged'
         : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
       expect([...store]).toEqual(before)
@@ -6505,7 +6505,7 @@ describe('a pause stored under smart, while Auto keepwarm is set to something el
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 200000, prompt_cache_likely_expired: true })
     if ((await $.prompt.submit(prompt('continue'))).drop !== undefined) await $.prompt.submit(prompt('continue'))
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   for (const autoWarm of ['on', 'off'] as const) {
@@ -6525,8 +6525,8 @@ describe('a pause stored under smart, while Auto keepwarm is set to something el
 })
 
 describe('smart Auto keepwarm', () => {
-  // 200,502 tokens on Fable 5.1: a $4.01 rewrite and a $0.05 read. The default Ping floor of 2 makes a $2.01 budget, 40
-  // reads, so 39 pings stay under it: a window of 39 periods and half of one more, 32h55m.
+  // 200,502 tokens on Fable 5.1: a $4.01 rewrite and a $0.05 read. The default Ping floor of 2 makes a $2.01 budget, which
+  // would pay for 39 pings; no break gets more than 19: a window of 19 periods and half of one more, 16h15m.
   const smart = { options: { autoWarm: 'smart' } }
   const dear: ForkAnswer = { read: 200000, write: 0, out: 20000 }
   const skipped = (logs: string[]) => logs.filter(line => /skipped a ping/.test(line))
@@ -6546,11 +6546,11 @@ describe('smart Auto keepwarm', () => {
     const w = world(on, warms(3))
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left · ping in 50m/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left · ping in 50m/)
     await clock.advance(150 * MIN)
     expect(w.forks.length).toBe(3)
     expect(w.logs.filter(line => /cold write/.test(line))).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: after each turn, up to 39 pings \(32h55m\) while this break's spend stays under \$2\.01, against a \$4\.01 rewrite\n/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: after each turn, up to 19 pings \(16h15m, the longest it holds a break\) while this break's spend stays under \$2\.01, against a \$4\.01 rewrite\n/)
   })
 
   test('opens its window on Opus 5.6, which 2.5.3 had no price row for', smart, async ($, on) => {
@@ -6570,9 +6570,9 @@ describe('smart Auto keepwarm', () => {
     await $.turn.complete(turn())
     await clock.advance(10 * HOUR)
     expect(w.forks.length).toBe(12)
-    expect(w.status.at(-1)).toMatch(/^keepwarm 22h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 6h15m left/)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left · ping in 50m/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left · ping in 50m/)
   })
 
   test('a context under 50k tokens opens no window and sends no ping', smart, async ($, on) => {
@@ -6585,14 +6585,52 @@ describe('smart Auto keepwarm', () => {
     expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: waits for a context of 50,000 tokens/)
   })
 
-  test('a model with no price row opens no window', smart, async ($, on) => {
+  // The budget decides below 19 pings, the longest break above it.
+  for (const [model, pingFloor, window, pings, by] of [
+    ['claude-fable-5-1', 2, '16h15m', 19, 'cap'],
+    ['claude-fable-5-1', 0, '16h15m', 19, 'cap'],
+    ['claude-mythos-5-2', 2, '16h15m', 19, 'cap'],
+    ['claude-opus-5-6', 1, '16h15m', 19, 'cap'],
+    ['claude-opus-5-6', 2, '16h15m', 19, 'budget'],
+    ['claude-opus-5-6', 4, '7h55m', 9, 'budget'],
+    ['claude-opus-5', 2, '7h55m', 9, 'budget'],
+    ['claude-opus-5', 0, '15h25m', 18, 'budget'],
+  ] as const) {
+    test(`${model} at Ping floor ${pingFloor}: ${pings} pings, then the cache is left to go cold`, { options: { autoWarm: 'smart', pingFloor } }, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      // A ping that says nothing back costs its read alone, so the budget is met at the read rate.
+      const w = world(on, Array.from({ length: 60 }, () => ({ read: 200502, write: 0, out: 0, input: 0 })), { model })
+      await $.session.start(session)
+      await $.turn.complete(turn({ usage: usage({ model }) }))
+      expect(w.status.at(-1)).toMatch(new RegExp(`^keepwarm ${window} left`))
+      const text = (await $.command.run(run('cache-tax', ''))).text ?? ''
+      expect(text).toContain(`\nSmart: after each turn, up to ${pings} pings (${window}${by === 'cap' ? ', the longest it holds a break' : ''}) while this break's spend stays under $`)
+      await clock.advance(72 * HOUR)
+      expect(w.forks.length).toBe(pings)
+      expect(skipped(w.logs)).toEqual([])
+    })
+  }
+
+  test('a model with no price row gets three hours, since there is no rewrite price to compare', smart, async ($, on) => {
     const clock = mock.clock(on, { now: START })
-    const w = world(on, warms(3), { model: 'claude-unknown-9' })
+    const model = 'claude-unknown-9'
+    const w = world(on, warms(9), { model })
+    answering(on, 'Send anyway')
     await $.session.start(session)
-    await $.turn.complete(turn({ usage: usage({ model: 'claude-unknown-9' }) }))
-    await clock.advance(2 * HOUR)
-    expect(w.forks.length).toBe(0)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: no window: this model has no price row to compare/)
+    await $.turn.complete(turn({ usage: usage({ model }) }))
+    expect(w.status.at(-1)).toMatch(/^keepwarm 3h00m left · ping in 50m/)
+    expect(w.logs.at(-1)).toBe("smart keepwarm is on: claude-unknown-9 has no price row to compare a rewrite with, so up to 3 pings (3h00m) a break keep this conversation's 200,502 tokens warm. /keepwarm off stops it in this session.")
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: after each turn, up to 3 pings \(3h00m\), a fixed window: this model has no price row to compare\nWindow: smart keepwarm's, sized again after each turn\nGuard: /)
+    await clock.advance(12 * HOUR)
+    expect(w.forks.length).toBe(3)
+    // Neither line about the next window claims a comparison it cannot make.
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ model }) }))
+    expect(w.logs.at(-1)).toBe('No cold rewrite was detected in the reported usage. Smart keepwarm keeps it armed for up to 3h00m.')
+    await clock.advance(12 * HOUR)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ model, cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
+    expect(w.logs.at(-1)).toBe('cold write of 201k tokens paid (n/a). Smart keepwarm holds the cache for up to 3h00m; /keepwarm off to stop.')
   })
 
   test('stops at the idle budget, then the guard and the paid write name the smart window', smart, async ($, on) => {
@@ -6620,10 +6658,10 @@ describe('smart Auto keepwarm', () => {
     const w = world(on, [dear, dear])
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(1)
-    // The first $1.05 receipt leaves one ping under the $2.01 budget: one period and half of another, not the 31h55m left.
+    // The first $1.05 receipt leaves one ping under the $2.01 budget: one period and half of another, not the 15h15m left.
     await $.turn.complete(turn())
     expect(w.status.at(-1)).toMatch(/^keepwarm 1h15m left · ping in 50m/)
   })
@@ -6634,7 +6672,7 @@ describe('smart Auto keepwarm', () => {
     const w = world(on, warms(3), { live })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     live.tokens = 30000
     await $.turn.complete(turn())
     expect(w.logs).toContain('smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.')
@@ -6676,8 +6714,8 @@ describe('smart Auto keepwarm', () => {
     await $.session.start(session)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nSmart: waits for a context of 50,000 tokens; below that a rewrite costs little')
     await $.turn.complete(turn())
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm 32h55m left · ping in 50m\n' +
-      "Smart: after each turn, up to 39 pings (32h55m) while this break's spend stays under $2.01, against a $4.01 rewrite\n" +
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm 16h15m left · ping in 50m\n' +
+      "Smart: after each turn, up to 19 pings (16h15m, the longest it holds a break) while this break's spend stays under $2.01, against a $4.01 rewrite\n" +
       "Window: smart keepwarm's, sized again after each turn\n" +
       'This break: $0.00 of $2.01 spent on pings')
     expect((await $.command.run(run('keepwarm', '1h'))).text).toMatch(/\nWindow: armed by hand; a turn hands it to smart keepwarm once smart's is longer\n/)
@@ -6697,8 +6735,8 @@ describe('smart Auto keepwarm', () => {
     const w = world(on, [dear, dear, dear, dear, dear])
     await $.session.start(session)
     await $.turn.complete(turn())
-    // Break-even at the read rate: ($4.01 - $0.05) / $0.05 = 79 reads, so 78 pings and half a period, 65h25m.
-    expect(w.status.at(-1)).toMatch(/^keepwarm 2d 17h left/)
+    // Break-even at the read rate is 79 reads, past the most pings a break gets.
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     await clock.advance(200 * MIN)
     // Each receipt says $1.05: three stay under the $3.96 a return would save, a fourth would not.
     expect(w.forks.length).toBe(3)
@@ -6718,7 +6756,7 @@ describe('smart Auto keepwarm', () => {
     expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nSmart: paused in this session by \/keepwarm off;/)
     await $.command.run(run('keepwarm', '1h'))
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   test('/keepwarm off stores the pause under the conversation; status leaves it, an arming /keepwarm takes it off', smart, async ($, on) => {
@@ -6754,7 +6792,7 @@ describe('smart Auto keepwarm', () => {
     await $.command.run(run('keepwarm', '1h'))
     expect(store.has('paused:S1')).toBe(false)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   test('the CLI\'s classic resume before session.start leaves the stored pause for the start to read', smart, async ($, on) => {
@@ -6777,7 +6815,7 @@ describe('smart Auto keepwarm', () => {
       const w = world(on, warms(1), { store, storeGate: async (op, key) => { if (fail && op === 'get' && key === 'paused:S1') throw new Error('store down') } })
       await $.session.start(session)
       await $.turn.complete(turn())
-      expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+      expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     })
   }
 
@@ -6795,7 +6833,7 @@ describe('smart Auto keepwarm', () => {
     await starting
     expect(store.has('paused:S1')).toBe(false)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   for (const [name, end] of [
@@ -6898,7 +6936,7 @@ describe('smart Auto keepwarm', () => {
     await resuming
     expect(store.has('paused:S1')).toBe(false)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   test('a turn that opens smart\'s window while an in-process resume reads the pause wins over it, as at session.start', smart, async ($, on) => {
@@ -6917,7 +6955,7 @@ describe('smart Auto keepwarm', () => {
     await $.turn.complete(turn())
     release.open()
     await resuming
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     expect((await $.command.run(run('keepwarm', 'status'))).text).not.toMatch(/paused/)
   })
 
@@ -6934,7 +6972,7 @@ describe('smart Auto keepwarm', () => {
       await $.classic.SessionStart({ session_id: 'S1', source: 'resume' })
       expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
       await $.turn.complete(turn())
-      expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+      expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     })
   }
 
@@ -6964,7 +7002,7 @@ describe('smart Auto keepwarm', () => {
     const read = async () => JSON.parse(((await $.command.run(peekCmd)) as { text: string }).text)
     expect(await read()).toMatchObject({ autoWarm: true, autoWarmMode: 'smart', keepwarm: 'off' })
     await $.turn.complete(turn())
-    expect(await read()).toMatchObject({ keepwarm: 'on', leftMs: 32 * HOUR + 55 * MIN })
+    expect(await read()).toMatchObject({ keepwarm: 'on', leftMs: 16 * HOUR + 15 * MIN })
   })
 
   test("its window stores whose it is, and a window armed by hand or an off takes that off the store", smart, async ($, on) => {
@@ -6973,17 +7011,17 @@ describe('smart Auto keepwarm', () => {
     world(on, [], { store })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 32 * HOUR + 55 * MIN)
-    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('deadline:S1')).toBe(START + 16 * HOUR + 15 * MIN)
+    expect(store.get('smart:S1')).toBe(START + 16 * HOUR + 15 * MIN)
     await $.command.run(run('keepwarm', '48h'))
     expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
     expect(store.has('smart:S1')).toBe(false)
-    // Smart's 32h55m is shorter than the 48 hours armed by hand, so the window is not handed back.
+    // Smart's 16h15m is shorter than the 48 hours armed by hand, so the window is not handed back.
     await $.turn.complete(turn())
     expect(store.has('smart:S1')).toBe(false)
     await $.command.run(run('keepwarm', '1h'))
     await $.turn.complete(turn())
-    expect(store.get('smart:S1')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('smart:S1')).toBe(START + 16 * HOUR + 15 * MIN)
     await $.command.run(run('keepwarm', 'off'))
     // Only the pause is left, for a restart that resumes this conversation.
     expect([...store.keys()]).toEqual(['paused:S1'])
@@ -7037,8 +7075,8 @@ describe('smart Auto keepwarm', () => {
     sid = 'S2'
     await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 0, context_tokens: 200502 })
     expect([...store.keys()].sort()).toEqual(['deadline:S2', 'smart:S2'])
-    expect(store.get('smart:S2')).toBe(START + 32 * HOUR + 55 * MIN)
-    expect(store.get('deadline:S2')).toBe(START + 32 * HOUR + 55 * MIN)
+    expect(store.get('smart:S2')).toBe(START + 16 * HOUR + 15 * MIN)
+    expect(store.get('deadline:S2')).toBe(START + 16 * HOUR + 15 * MIN)
   })
 
   test("a dead window's stored ownership goes at start even when the read of it fails", smart, async ($, on) => {
@@ -7082,7 +7120,7 @@ describe('smart keepwarm says so at its first window', () => {
   const smart = { options: { autoWarm: 'smart' } }
   const warms = (n: number): ForkAnswer[] => Array.from({ length: n }, () => warm)
   const notice = "smart keepwarm is on: this conversation's 200,502 tokens now cost more to re-write after a break ($4.01) than to keep warm (about $0.05 a ping), " +
-    'so up to 39 pings (32h55m) a break keep it warm, within $2.01. /keepwarm off stops it in this session.'
+    'so up to 19 pings (16h15m) a break keep it warm, within $2.01. /keepwarm off stops it in this session.'
   const told = (logs: string[]) => logs.filter(line => line.startsWith('smart keepwarm is on:'))
   // A dialog nobody answers, as a person away from the keyboard: anything that opened one would hold the session here.
   function unanswered(on: On) {
@@ -7121,7 +7159,7 @@ describe('smart keepwarm says so at its first window', () => {
     expect(w.entered).toEqual(['next'])
     expect(opened).toEqual([])
     expect(told(w.logs)).toEqual([notice])
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 
   test('/keepwarm off after it stops warming, and re-arming does not say it again', smart, async ($, on) => {
@@ -7136,7 +7174,7 @@ describe('smart keepwarm says so at its first window', () => {
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off\nSmart: paused in this session by /keepwarm off; the next arming /keepwarm resumes it')
     await $.command.run(run('keepwarm', '1h'))
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     expect(told(w.logs).length).toBe(1)
   })
 
@@ -7149,6 +7187,333 @@ describe('smart keepwarm says so at its first window', () => {
     await $.classic.SessionStart({ session_id: 'S2', source: 'clear' })
     await $.turn.complete(turn())
     expect(told(w.logs).length).toBe(2)
+  })
+})
+
+describe('smart keepwarm from the first response of a turn', () => {
+  const smart = { options: { autoWarm: 'smart' } }
+  const warms = (n: number): ForkAnswer[] => Array.from({ length: n }, () => warm)
+  const told = (logs: string[]) => logs.filter(line => /^smart keepwarm is on/.test(line))
+  // The request that writes the first context, as a new conversation's does.
+  const wrote = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+  const respond = async ($: Engine, index = 0, over: { agentId?: string; turnId?: string } = {}) => {
+    for await (const c of $.turn.step({ turnId: 'first', index, model: 'claude-fable-5-1', messageCount: 1 + index * 2, ...over })) void c
+  }
+
+  test('a first turn that stands at a question for hours is kept warm, and its end sizes the window again', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(9), { live: {}, steps: [wrote, usage()] })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(0)
+    expect(told(w.logs).length).toBe(1)
+    expect(told(w.logs)[0]).toMatch(/this conversation's 200,002 tokens now cost more to re-write after a break \(\$4\.00\)/)
+    expect(w.status.at(-1)).toBe('keepwarm 16h15m left · ping in 50m · 200k tokens · 1h rewrite up to $4.00')
+    await clock.advance(5 * HOUR)
+    expect(w.forks.length).toBe(6)
+    // Answered: the next request reads the cache the pings held, so nothing is scored as a cold write.
+    await respond($, 1)
+    await $.turn.complete(turn({ turnId: 'first' }))
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left · ping in 50m/)
+    expect(told(w.logs).length).toBe(1)
+    expect(w.logs.filter(line => /cold write/.test(line))).toEqual([])
+  })
+
+  test('under on, the default, a first turn still opens nothing', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(3), { live: {}, steps: [wrote] })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that grows past 50k tokens opens the window at that response, not before', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const small = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 30000 })
+    const grown = usage({ cache_read_input_tokens: 30000, cache_creation_input_tokens: 40000 })
+    const w = world(on, warms(3), { live: {}, steps: [small, grown] })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(MIN)
+    expect(told(w.logs)).toEqual([])
+    await respond($, 1)
+    await clock.advance(50 * MIN)
+    expect(told(w.logs).length).toBe(1)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test("a subagent's response and one that reached no cache open nothing", smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(3), { live: {}, steps: [wrote, usage({ input_tokens: 200000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })] })
+    await $.session.start(session)
+    await respond($, 0, { agentId: 'a1', turnId: 'sub' })
+    await clock.advance(MIN)
+    expect(w.status.at(-1)).toBe(undefined)
+    await respond($)
+    await clock.advance(3 * HOUR)
+    expect(told(w.logs)).toEqual([])
+    expect(w.forks.length).toBe(0)
+  })
+
+  for (const [name, promptCache] of [
+    ['a five-minute cache', { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }],
+    ['nothing cached', { isWarm: false, ttl: '1h' }],
+  ] as const) {
+    test(`a first response Claude Code reports as ${name} opens nothing and says nothing`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current: PromptCacheFixture | undefined
+      const w = world(on, warms(3), { live: {}, steps: [wrote], promptCache: () => current })
+      await $.session.start(session)
+      current = promptCache
+      await respond($)
+      await clock.advance(3 * HOUR)
+      expect(w.logs).toEqual([])
+      expect(w.forks.length).toBe(0)
+    })
+  }
+
+  test('a usage read that fails at the response leaves the one-hour clock, so the window opens', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let down = false
+    const w = world(on, warms(3), { live: {}, steps: [wrote], usageGate: async () => { if (down) throw new Error('usage down') } })
+    await $.session.start(session)
+    down = true
+    await respond($)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('a /keepwarm off while the turn stands stops it, and the turn opens nothing again', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(9), { live: {}, steps: [wrote, usage(), usage()] })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(HOUR)
+    expect(w.forks.length).toBe(1)
+    await $.command.run(run('keepwarm', 'off'))
+    await respond($, 1)
+    await respond($, 2)
+    await $.turn.complete(turn({ turnId: 'first' }))
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  // Holds the usage read of the response until released.
+  const held = () => {
+    const gate = { hold: false, entered: latch(), release: latch() }
+    const usageGate = async () => {
+      if (!gate.hold) return
+      gate.hold = false
+      gate.entered.open()
+      await gate.release.wait
+    }
+    return { gate, usageGate }
+  }
+
+  for (const what of ['/keepwarm off', '/clear', "the turn's end"] as const) {
+    test(`${what} while the response's usage read is out decides, not the read`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const { gate, usageGate } = held()
+      const live: { tokens?: number } = {}
+      const w = world(on, warms(9), { live, steps: [wrote], usageGate })
+      await $.session.start(session)
+      gate.hold = true
+      await respond($)
+      await gate.entered.wait
+      if (what === '/keepwarm off') await $.command.run(run('keepwarm', 'off'))
+      else if (what === '/clear') await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      else {
+        // The turn left a context under the floor, as after a compaction, so its end opens nothing.
+        live.tokens = 20000
+        await $.turn.complete(turn({ turnId: 'first' }))
+      }
+      gate.release.open()
+      await clock.advance(3 * HOUR)
+      expect(told(w.logs)).toEqual([])
+      expect(w.forks.length).toBe(0)
+      expect(w.status.at(-1)).toBe(undefined)
+    })
+  }
+
+  test('a window restored by a restart pings through a first turn back that stands for hours', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START + 50 * MIN })
+    const store = new Map<string, unknown>([['deadline:S1', START + 10 * HOUR], ['smart:S1', START + 10 * HOUR]])
+    const w = world(on, [{ isAnswered: false, reason: 'nothing-to-fork' }, ...warms(9)], { store, live: {}, steps: [usage()] })
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 40 * 60, context_tokens: 200000, prompt_cache_likely_expired: false })
+    // The restarted process has nothing to fork, so the window waits for a turn.
+    await clock.advance(15 * MIN)
+    expect(w.forks.length).toBe(1)
+    await respond($)
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(4)
+  })
+
+  test('a return with minutes left on the window sizes it again, so a turn that stands on is held', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(30), { steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(16 * HOUR)
+    expect(w.forks.length).toBe(19)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 15m left/)
+    await respond($)
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(22)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 13h15m left/)
+    // The break ended with the response, so its nineteen pings do not count against this one.
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/\nThis break: \$0\.15 of \$2\.01 spent on pings/)
+  })
+
+  test('only the first response of a turn sizes an open window, and one armed by hand for longer stays', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const writes: string[] = []
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store, steps: [usage(), usage(), usage(), usage()], storeGate: async (op, key) => { if (op === 'set' && key.startsWith('deadline:')) writes.push(key) } })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(MIN)
+    await respond($, 1)
+    await clock.advance(MIN)
+    await respond($, 2)
+    await clock.advance(MIN)
+    expect(writes.length).toBe(1)
+    await $.turn.complete(turn({ turnId: 'first' }))
+    await $.command.run(run('keepwarm', '48h'))
+    await respond($, 0, { turnId: 'second' })
+    await clock.advance(MIN)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 47h59m left/)
+    expect(store.has('smart:S1')).toBe(false)
+  })
+
+  test("a rewrite the return paid is scored against the last turn's context, not the larger one it left", smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const grown = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 500000 })
+    const live = { tokens: 200502 }
+    const w = world(on, warms(30), { live, steps: [grown] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(20 * HOUR)
+    await respond($)
+    await clock.advance(MIN)
+    live.tokens = 500002
+    await $.turn.complete(turn({ turnId: 'first', usage: grown }))
+    expect(w.logs.filter(line => /^cold write of 201k tokens paid/.test(line)).length).toBe(1)
+  })
+
+  test('a return after the budget was spent pings again from its first response', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const dear: ForkAnswer = { read: 200000, write: 0, out: 20000 }
+    const w = world(on, [dear, dear, dear], { steps: [usage()] })
+    answering(on, 'Send anyway ($4.01)')
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(1)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    await respond($)
+    await clock.advance(HOUR)
+    expect(w.forks.length).toBe(2)
+  })
+})
+
+describe('/keepwarm off others', () => {
+  const smart = { options: { autoWarm: 'smart' } }
+  const warms = (n: number): ForkAnswer[] => Array.from({ length: n }, () => warm)
+  const reply = 'every other session stops keepwarm before its next ping, unless a turn is running there or you use it again first; its next turn arms as usual. This session is unchanged'
+
+  test('stores when and where it was run, and leaves its own session warming', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    expect((await $.command.run(run('keepwarm', 'off others'))).text).toBe(reply)
+    expect(store.get('off-others')).toEqual({ at: START + 10 * MIN, by: 'S1' })
+    expect(store.has('paused:S1')).toBe(false)
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(3)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 13h05m left/)
+  })
+
+  for (const [name, options, arm] of [
+    ["smart's window", { autoWarm: 'smart' }, null],
+    ['a window armed by hand', {}, '24h'],
+    ['always', {}, 'always'],
+  ] as const) {
+    test(`an idle session sends nothing after one run elsewhere, says so, and its next turn arms as usual: ${name}`, { options }, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const w = world(on, warms(9), { store })
+      await $.session.start(session)
+      if (arm) await $.command.run(run('keepwarm', arm))
+      await $.turn.complete(turn())
+      await clock.advance(HOUR)
+      expect(w.forks.length).toBe(1)
+      store.set('off-others', { at: START + HOUR, by: 'S2' })
+      await clock.advance(5 * HOUR)
+      expect(w.forks.length).toBe(1)
+      expect(w.status.at(-1)).toBe('keepwarm stopped: switched off by /keepwarm off others in another session')
+      expect(store.has('deadline:S1')).toBe(false)
+      expect(store.has('paused:S1')).toBe(false)
+      await $.turn.complete(turn())
+      await clock.advance(HOUR)
+      expect(w.forks.length).toBe(arm === '24h' ? 1 : 2)
+    })
+  }
+
+  test('a session used again before its next ping never notices it', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(20 * MIN)
+    store.set('off-others', { at: START + 20 * MIN, by: 'S2' })
+    await clock.advance(10 * MIN)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('a turn still running keeps its pings', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store, steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    for await (const c of $.turn.step({ turnId: 'long', index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c
+    store.set('off-others', { at: START + 20 * MIN, by: 'S2' })
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  for (const [name, value, down] of [
+    ['a stamp this mod did not write', 'yes', false],
+    ['a stamp without a time', { by: 'S2' }, false],
+    ['a failed read', { at: START + HOUR, by: 'S2' }, true],
+  ] as const) {
+    test(`${name} stops nothing`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['off-others', value]])
+      const w = world(on, warms(9), { store, storeGate: async (op, key) => { if (down && op === 'get' && key === 'off-others') throw new Error('store down') } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(2 * HOUR)
+      expect(w.forks.length).toBe(2)
+    })
+  }
+
+  test('takes no further word', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', 'off others now'))).text).toBe('off takes no other word than others; keepwarm is unchanged')
+    expect(store.size).toBe(0)
   })
 })
 
@@ -7192,7 +7557,7 @@ describe('smart keepwarm on the cache Claude Code reports', () => {
     const w = world(on, [warm], { promptCache: () => current })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
     current = fiveMin(START + 5 * MIN)
     await $.turn.complete(turn())
     expect(w.logs.at(-1)).toBe('smart keepwarm closed its window after this turn: no window: this cache lasts 5m, and a ping every 50m cannot hold it.')
@@ -7224,7 +7589,7 @@ describe('smart keepwarm on the cache Claude Code reports', () => {
     gate.release.open()
     await first
     // Counted from the later turn's end, not from when the older read came back.
-    expect(w.status.at(-1)).toMatch(/^keepwarm 29h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 13h15m left/)
   })
 
   test("a /keepwarm typed while the turn's usage read is out keeps its window; the next turn hands it to smart", smart, async ($, on) => {
@@ -7240,7 +7605,7 @@ describe('smart keepwarm on the cache Claude Code reports', () => {
     await ending
     expect(w.status.at(-1)).toMatch(/^keepwarm 2h00m left/)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 32h55m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
   })
 })
 
