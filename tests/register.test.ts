@@ -5558,6 +5558,16 @@ describe('smart Auto keepwarm', () => {
     expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/\nsmart       after each turn, up to 39 pings \(32h55m\) while this break's spend stays under \$2\.01, against a \$4\.01 rewrite\n/)
   })
 
+  test('opens its window on Opus 5.6, which 2.5.3 had no price row for', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, warms(1), { model: 'claude-opus-5-6' })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-5-6' }) }))
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left · ping in 50m/)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('each turn renews the window from its own end', smart, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, warms(20))
