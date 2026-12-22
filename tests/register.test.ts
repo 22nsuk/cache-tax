@@ -3277,7 +3277,7 @@ describe('keepwarm input', () => {
       const reply = await $.command.run(run('keepwarm', args))
       expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other word than others; keepwarm is unchanged'
         : args.startsWith('status ') ? 'status takes no other words; keepwarm is unchanged'
-        : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+        : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, off others, or status; keepwarm is unchanged')
       expect([...store]).toEqual(before)
       expect(writes).toEqual([])
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/24h00m left · ping in 50m/)
@@ -3355,7 +3355,7 @@ describe('keepwarm input', () => {
       world(on, [])
       await $.session.start(session)
       const r = await $.command.run(run('keepwarm', args))
-      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, off others, or status; keepwarm is unchanged')
     })
   }
 
@@ -7515,6 +7515,363 @@ describe('/keepwarm off others', () => {
     expect((await $.command.run(run('keepwarm', 'off others now'))).text).toBe('off takes no other word than others; keepwarm is unchanged')
     expect(store.size).toBe(0)
   })
+
+  test('a window armed by hand after it is use: it keeps its pings, whatever the last response', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    store.set('off-others', { at: START + 10 * MIN, by: 'S2' })
+    await clock.advance(5 * MIN)
+    await $.command.run(run('keepwarm', '2h'))
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(2)
+    expect(w.status.filter(row => /off others/.test(row ?? ''))).toEqual([])
+  })
+
+  test('always switched on after it keeps its pings, and a status in between is no use', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '6h'))
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    store.set('off-others', { at: START + 10 * MIN, by: 'S2' })
+    await clock.advance(5 * MIN)
+    await $.command.run(run('keepwarm', 'status'))
+    await clock.advance(40 * MIN)
+    expect(w.forks.length).toBe(0)
+    expect(w.status.at(-1)).toBe('keepwarm stopped: switched off by /keepwarm off others in another session')
+    await $.command.run(run('keepwarm', 'always'))
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBeGreaterThan(0)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 4h\d\dm left/)
+  })
+
+  test('a conversation resumed in this process after it keeps the window it carried', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store, sid: () => sid, live: { tokens: 200502 } })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '6h'))
+    await $.turn.complete(turn())
+    store.set('off-others', { at: START + 10 * MIN, by: 'S9' })
+    await clock.advance(15 * MIN)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume' as const, seconds_since_last_response: 30 * 60, context_tokens: 200502, prompt_cache_likely_expired: false })
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBeGreaterThan(0)
+    expect(w.status.at(-1)).not.toMatch(/off others/)
+  })
+
+  // The CLI can report the resume before session.start has run; either may be what seats the conversation.
+  for (const first of ['session.start', 'the resume'] as const) {
+    test(`a restart of the app after it is no use, with ${first} first: the window it restores sends nothing`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 20 * MIN })
+      const store = new Map<string, unknown>([['deadline:S1', START + 6 * HOUR], ['off-others', { at: START + 10 * MIN, by: 'S2' }]])
+      const w = world(on, warms(9), { store, live: { tokens: 200502 } })
+      const resume = () => $.classic.SessionStart({ session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 20 * 60, context_tokens: 200502, prompt_cache_likely_expired: false })
+      if (first === 'the resume') await resume()
+      await $.session.start(session)
+      if (first === 'session.start') await resume()
+      await clock.advance(3 * HOUR)
+      expect(w.forks.length).toBe(0)
+      expect(w.status.filter(row => /off others/.test(row ?? '')).length).toBeGreaterThan(0)
+      expect(store.has('deadline:S1')).toBe(false)
+    })
+  }
+
+  test('a turn stopped before its end was reported still counts as use', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, warms(9), { store, steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    store.set('off-others', { at: START + 10 * MIN, by: 'S2' })
+    await clock.advance(5 * MIN)
+    for await (const c of $.turn.step({ turnId: 'cut', index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c
+    await clock.advance(MIN)
+    await $.turn.complete(turn({ turnId: 'cut', usage: undefined, isAborted: true }))
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(2)
+  })
+})
+
+describe('a turn that stands after it changed the cache', () => {
+  const smart = { options: { autoWarm: 'smart' } }
+  const reads = (n: number, read = 200000): ForkAnswer[] => Array.from({ length: n }, () => ({ read, write: 0 }))
+  const gate = () => { let open = () => {}; const wait = new Promise<void>(done => { open = done }); return { wait, open } }
+  const respond = async ($: Engine, index = 0, turnId = 'now', model = 'claude-fable-5-1') => {
+    for await (const c of $.turn.step({ turnId, index, model, messageCount: 1 + index * 2 })) void c
+  }
+  const small = usage({ cache_read_input_tokens: 25000, cache_creation_input_tokens: 0 })
+  const paid = (logs: string[]) => logs.filter(line => /^cold write/.test(line))
+
+  for (const at of [0, 1] as const) {
+    test(`a context grown at response ${at} is what its pings are budgeted and shown at`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const live = { tokens: 60002 }
+      const before = usage({ cache_read_input_tokens: 60000, cache_creation_input_tokens: 0 })
+      const grown = usage({ cache_read_input_tokens: 60000, cache_creation_input_tokens: 240000 })
+      const w = world(on, reads(25, 300000), { live, steps: at ? [before, grown] : [grown] })
+      await $.session.start(session)
+      await $.turn.complete(turn({ usage: before }))
+      await clock.advance(MIN)
+      for (let i = 0; i <= at; i++) await respond($, i)
+      await clock.advance(MIN)
+      expect(w.status.at(-1)).toMatch(/ · 300k tokens · 1h rewrite up to \$6\.00$/)
+      await clock.advance(17 * HOUR)
+      expect(w.forks.length).toBe(19)
+      expect(w.logs.filter(line => /skipped a ping/.test(line))).toEqual([])
+    })
+  }
+
+  test('its writes are still scored against the context it began with', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 100002 }
+    // The first request re-writes the 100k the last turn left and 200k more; the second reads it all.
+    const w = world(on, reads(9), { live, steps: [usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 300000 }), usage({ cache_read_input_tokens: 300000, cache_creation_input_tokens: 1000 })] })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 0 }) }))
+    await clock.advance(MIN)
+    await respond($)
+    await respond($, 1)
+    // The engine's figure at the end has the last answer in it too, and is the context from then on.
+    live.tokens = 320002
+    await $.turn.complete(turn({ turnId: 'now', usage: usage({ cache_read_input_tokens: 300000, cache_creation_input_tokens: 301000 }) }))
+    expect(paid(w.logs).length).toBe(1)
+    expect(paid(w.logs)[0]).toMatch(/^cold write of 100k tokens paid \(\$2\.00\)/)
+    expect(w.status.at(-1)).toMatch(/ · 320k tokens · /)
+  })
+
+  test('a compaction later in the turn leaves that score as it was', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 100002 }
+    const w = world(on, reads(9), { live, steps: [usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 300000 }), usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 60000 })] })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 0 }) }))
+    await clock.advance(MIN)
+    await respond($)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await respond($, 1)
+    live.tokens = 60002
+    await $.turn.complete(turn({ turnId: 'now', usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 360000 }) }))
+    expect(paid(w.logs).length).toBe(1)
+    expect(paid(w.logs)[0]).toMatch(/^cold write of 100k tokens paid/)
+  })
+
+  test('after a turn that never reported its end, the next is scored against what its responses left', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 100002 }
+    const w = world(on, reads(9), { live, steps: [usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 200000 }), usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 300000 })] })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 0 }) }))
+    await clock.advance(MIN)
+    await respond($, 0, 'lost')
+    await respond($, 0, 'next')
+    live.tokens = 300002
+    await $.turn.complete(turn({ turnId: 'next', usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 300000 }) }))
+    expect(paid(w.logs)[0]).toMatch(/^cold write of 300k tokens paid/)
+  })
+
+  test('under on, the default, a running turn leaves the context at the last turn\'s figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, reads(9), { live: { tokens: 25002 }, steps: [usage({ cache_read_input_tokens: 25000, cache_creation_input_tokens: 275000 })] })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '6h'))
+    await $.turn.complete(turn({ usage: small }))
+    await respond($)
+    await clock.advance(MIN)
+    expect(w.status.at(-1)).toMatch(/ · 25k tokens · /)
+  })
+
+  test('its pings are priced for the model the response ran on', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const model = 'claude-nova-9'
+    const w = world(on, reads(9), { live: { tokens: 200502 }, model: () => 'claude-fable-5-1', steps: [usage({ model })] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await respond($, 0, 'now', model)
+    await clock.advance(0)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 3h00m left/)
+  })
+
+  test('a response cached for an hour after a five-minute turn is held', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let report = { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }
+    const w = world(on, reads(9), { steps: [usage()], promptCache: () => report })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * MIN)
+    report = { isWarm: true, ttl: '1h', expiresAt: START + 62 * MIN }
+    await respond($)
+    await clock.advance(150 * MIN)
+    expect(w.forks.length).toBe(3)
+    expect(w.status.at(-1)).toMatch(/ · 1h rewrite up to \$4\.01$/)
+  })
+
+  for (const late of ['response', 'end'] as const) {
+    test(`a ${late} half an hour after its request still gets nineteen pings, not twenty`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const g = gate()
+      const w = world(on, reads(30), { steps: [usage()], stepGate: async () => { if (late === 'response') await g.wait } })
+      await $.session.start(session)
+      const step = respond($)
+      if (late === 'end') await step
+      await clock.advance(30 * MIN)
+      g.open()
+      await step
+      if (late === 'end') await $.turn.complete(turn({ turnId: 'now', durationMs: 30 * MIN }))
+      await clock.advance(MIN)
+      expect(w.status.at(-1)).toMatch(/^keepwarm 15h44m left/)
+      await clock.advance(20 * HOUR)
+      expect(w.forks.length).toBe(19)
+    })
+  }
+
+  test('a turn that works for hours before it stands has the whole window ahead of it', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const writes: string[] = []
+    const w = world(on, reads(30), { store: new Map(), steps: Array.from({ length: 10 }, () => usage()), storeGate: async (op, key) => { if (op === 'set' && key.startsWith('deadline:')) writes.push(key) } })
+    await $.session.start(session)
+    for (let i = 0; i < 10; i++) {
+      await respond($, i)
+      await clock.advance(i < 9 ? 20 * MIN : MIN)
+    }
+    // Three hours of work in twenty-minute steps: the window was written once an hour, not at every response.
+    expect(writes.length).toBe(4)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h14m left/)
+    await clock.advance(17 * HOUR)
+    expect(w.forks.length).toBe(19)
+  })
+
+  test('a later response leaves a window armed by hand to the turn\'s end', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, reads(9), { steps: [usage(), usage()] })
+    await $.session.start(session)
+    await respond($)
+    await clock.advance(MIN)
+    await $.command.run(run('keepwarm', '2h'))
+    await clock.advance(55 * MIN)
+    await respond($, 1)
+    await clock.advance(0)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 1h05m left/)
+    await $.turn.complete(turn({ turnId: 'now' }))
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
+  })
+
+  test('a turn that ends long after the window its response opened writes no window that is already over', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const writes: unknown[] = []
+    const store = new Map<string, unknown>()
+    const model = 'claude-nova-9'
+    const w = world(on, reads(9), { store, live: { tokens: 200502 }, model: () => model, steps: [usage({ model })], storeGate: async (op, key) => { if (op === 'set' && key.startsWith('deadline:')) writes.push(key) } })
+    await $.session.start(session)
+    await respond($, 0, 'now', model)
+    await clock.advance(8 * HOUR)
+    expect(w.forks.length).toBe(3)
+    expect(writes.length).toBe(1)
+    await $.turn.complete(turn({ turnId: 'now', usage: usage({ model }), durationMs: 8 * HOUR }))
+    await clock.advance(0)
+    expect(writes.length).toBe(1)
+    expect(store.has('deadline:S1')).toBe(false)
+  })
+
+  test('the turn before it, read late, does not take the context back, and is what its writes are scored against', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const g = gate()
+    let hold = false
+    const live = { tokens: 60002 }
+    const w = world(on, reads(9), { live, steps: [usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 200000 }), usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 301000 })], usageGate: async () => { if (hold) { hold = false; live.tokens = 100002; await g.wait } } })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 60000, cache_creation_input_tokens: 0 }) }))
+    hold = true
+    const before = $.turn.complete(turn({ turnId: 'before', usage: usage({ cache_read_input_tokens: 60000, cache_creation_input_tokens: 40000 }) }))
+    await clock.advance(1000)
+    await respond($)
+    await clock.advance(1000)
+    g.open()
+    await before
+    await clock.advance(1000)
+    expect(w.status.at(-1)).toMatch(/ · 300k tokens · 1h rewrite up to \$6\.00$/)
+    await respond($, 1)
+    live.tokens = 301002
+    await $.turn.complete(turn({ turnId: 'now', usage: usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 501000 }) }))
+    expect(paid(w.logs).length).toBe(1)
+    expect(paid(w.logs)[0]).toMatch(/^cold write of 100k tokens paid \(\$2\.00\)/)
+  })
+
+  test('a /keepwarm typed while the response\'s usage read is out keeps its window until the turn ends', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const g = gate()
+    let hold = false
+    const w = world(on, reads(9), { steps: [usage()], usageGate: async () => { if (hold) { hold = false; await g.wait } } })
+    await $.session.start(session)
+    hold = true
+    await respond($)
+    await clock.advance(1000)
+    await $.command.run(run('keepwarm', '2h'))
+    g.open()
+    await clock.advance(1000)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 2h00m left/)
+    await $.turn.complete(turn({ turnId: 'now' }))
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h1[45]m left/)
+  })
+})
+
+describe('what an older turn\'s end leaves alone', () => {
+  const gate = () => { let open = () => {}; const wait = new Promise<void>(done => { open = done }); return { wait, open } }
+
+  test('the record of the request a later turn sent', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const g = gate()
+    let hold = false
+    world(on, [], { store, steps: [usage(), usage()], storeGate: async (op, key) => { if (hold && op === 'get' && key === 'always') { hold = false; await g.wait } } })
+    const respond = async (turnId: string) => { for await (const c of $.turn.step({ turnId, index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c }
+    await $.session.start(session)
+    await respond('older')
+    hold = true
+    const older = $.turn.complete(turn({ turnId: 'older' }))
+    await clock.advance(2 * MIN)
+    await respond('later')
+    await $.turn.complete(turn({ turnId: 'later' }))
+    const record = { at: START + 2 * MIN, responseAt: START + 2 * MIN, cached: 200500, build: '1.2.3@test-build' }
+    expect(store.get('built:S1')).toEqual(record)
+    g.open()
+    await older
+    await clock.advance(0)
+    expect(store.get('built:S1')).toEqual(record)
+  })
+
+  for (const [args, row, every] of [['30m every 4m', /^keepwarm 30m left · ping in 4m/, 4 * MIN], ['2h', /^keepwarm 2h00m left · ping in 50m/, undefined]] as const) {
+    test(`a /keepwarm ${args} typed after it ended, with always on, until the next turn`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', true]])
+      const g = gate()
+      let hold = false
+      const w = world(on, [warm], { store, storeGate: async (op, key) => { if (hold && op === 'get' && key === 'always') { hold = false; await g.wait } } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      hold = true
+      const ended = $.turn.complete(turn())
+      await clock.advance(0)
+      await $.command.run(run('keepwarm', args))
+      g.open()
+      await ended
+      await clock.advance(0)
+      expect(w.status.at(-1)).toMatch(row)
+      expect(store.get('every:S1')).toBe(every)
+      await $.turn.complete(turn())
+      expect(w.status.at(-1)).toMatch(/^keepwarm (always · )?6h00m left/)
+    })
+  }
 })
 
 describe('smart keepwarm on the cache Claude Code reports', () => {
