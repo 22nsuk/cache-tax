@@ -1,7 +1,7 @@
 {
   "name": "cache-tax",
-  "version": "2.7.1",
-  "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+; a five-minute cache is followed from 2.1.337.",
+  "version": "2.7.2",
+  "description": "A Claude Code mod that keeps a one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+; a five-minute cache is followed from 2.1.337.",
   "author": {
     "name": "Karan Bansal",
     "url": "https://karanbansal.in/"
@@ -29,12 +29,12 @@
     "autoWarm": {
       "type": "string",
       "title": "Auto keepwarm",
-      "description": "on: after you pay a cold cache write, keepwarm arms itself for three hours (the default). off: keepwarm only runs when you arm it with /keepwarm. smart: after every turn with a context of 50k tokens or more, keepwarm arms itself before anything is paid, for as many pings as cost less than the rewrite they avoid (the Ping floor budget, or break-even with Ping floor 0), sizes that window again after every turn (shorter after a compaction or a dearer ping, closed under 50k), and says so once per conversation, at its first window, with a transcript line (no dialog to answer; /keepwarm off stops it).",
-      "default": "on",
+      "description": "smart (the default): with a context of 50k tokens or more, keepwarm arms itself before anything is paid, as soon as a response arrives, for as many pings as cost less than the rewrite they avoid (the Ping floor budget, or break-even with Ping floor 0; 19 at most, 16h15m, which is also what a model with no price row gets), sizes that window again after every turn (shorter after a compaction or a dearer ping, closed under 50k), and says so once per conversation, at its first window, with a transcript line. /keepwarm off turns it off in a session and /keepwarm turns it back on; it takes no window of your own and no always. It needs a one-hour cache. off: keepwarm only runs when you arm it with /keepwarm. on: the original mod's default, kept so its code and tests still run: keepwarm arms itself for three hours after you pay a cold cache write.",
+      "default": "smart",
       "options": [
-        "on",
+        "smart",
         "off",
-        "smart"
+        "on"
       ]
     },
     "pingFloor": {
