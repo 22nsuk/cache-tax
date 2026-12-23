@@ -7194,6 +7194,18 @@ describe('smart Auto keepwarm', () => {
     ])
   })
 
+  test('a cold send that re-wrote nothing, with no window open and none that pays, says why none opens', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN } })
+    answering(on, 'Send anyway ($2.51)')
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ cache_creation_input_tokens: 0 }) }))
+    expect(w.logs.at(-1)).toBe('No cold rewrite was detected in the reported usage. Smart keepwarm opened no window: this cache lasts 5m, and a ping every 50m cannot hold it.')
+  })
+
   test('an off and then /keepwarm while a turn\'s end reads usage: the window /keepwarm opened stands', smart, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const entered = latch(), release = latch()
@@ -8049,6 +8061,156 @@ describe('what an older turn\'s end leaves alone', () => {
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off/)
     })
   }
+})
+
+describe('what an older turn\'s end leaves alone: a compaction no answer of it has followed', () => {
+  const respond = async ($: Engine, turnId: string, index = 0, messageCount = 3) => { for await (const c of $.turn.step({ turnId, index, model: 'claude-fable-5-1', messageCount })) void c }
+  const compact = ($: Engine) => $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  const wrote = (tokens: number) => usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: tokens })
+  const paid = (logs: string[]) => logs.filter(line => /^cold write/.test(line))
+  const unanswered = undefined as unknown as TurnUsage
+  const ends = {
+    'just ends': async ($: Engine) => { await $.turn.complete(turn({ turnId: 'now' })) },
+    'ends as its next request is interrupted': async ($: Engine) => { await respond($, 'now', 1, 1); await $.turn.complete(turn({ turnId: 'now', isAborted: true, reason: 'aborted' })) },
+    'ends as its next request fails': async ($: Engine) => { await respond($, 'now', 1, 1); await $.turn.complete(turn({ turnId: 'now', reason: 'error' } as never)) },
+  }
+
+  for (const autoWarm of ['smart', 'on'] as const) {
+    const under = { options: { autoWarm } }
+
+    for (const [name, end] of Object.entries(ends)) {
+      const steps = () => name === 'just ends' ? [usage(), wrote(60000)] : [usage(), unanswered, wrote(60000)]
+
+      test(`${autoWarm}: a turn compacted after its last answer ${name}: the next turn's summary write is no cold write`, under, async ($, on) => {
+        const clock = mock.clock(on, { now: START })
+        const live = { tokens: 200500 }
+        const w = world(on, [], { live, steps: steps() })
+        await $.session.start(session)
+        await $.turn.complete(turn())
+        await clock.advance(MIN)
+        await respond($, 'now')
+        await compact($)
+        live.tokens = 60000
+        await end($)
+        await clock.advance(MIN)
+        await respond($, 'next')
+        await $.turn.complete(turn({ turnId: 'next', usage: wrote(60000) }))
+        expect(paid(w.logs)).toEqual([])
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(autoWarm === 'smart' ? /^keepwarm 16h15m left/ : /^keepwarm is off/)
+      })
+
+      test(`${autoWarm}: a turn compacted after its last answer ${name}: no ping goes out before the next answer, and they go on after it`, under, async ($, on) => {
+        const clock = mock.clock(on, { now: START })
+        const live = { tokens: 200500 }
+        const w = world(on, Array.from({ length: 3 }, () => ({ read: 60000, write: 0 })), { live, steps: steps() })
+        await $.session.start(session)
+        await $.turn.complete(turn())
+        if (autoWarm === 'on') await $.command.run(run('keepwarm', '9h'))
+        await clock.advance(MIN)
+        await respond($, 'now')
+        await compact($)
+        live.tokens = 60000
+        await end($)
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/waiting for the first turn after compaction/)
+        await clock.advance(3 * HOUR)
+        expect(w.forks.length).toBe(0)
+        await respond($, 'next')
+        await $.turn.complete(turn({ turnId: 'next', usage: wrote(60000) }))
+        await clock.advance(51 * MIN)
+        expect(w.forks.length).toBe(1)
+      })
+    }
+
+    test(`${autoWarm}: a turn that answers after its compaction settles it, and a later rewrite is a cold write again`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const live = { tokens: 200500 }
+      const w = world(on, [], { live, steps: [usage(), wrote(60000), wrote(60500)] })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await respond($, 'now')
+      await compact($)
+      live.tokens = 60000
+      await respond($, 'now', 1, 1)
+      await $.turn.complete(turn({ turnId: 'now', usage: usage({ cache_creation_input_tokens: 60500 }) }))
+      expect(paid(w.logs)).toEqual([])
+      await $.command.run(run('keepwarm', 'off'))
+      await clock.advance(3 * HOUR)
+      await respond($, 'next', 0, 5)
+      await $.turn.complete(turn({ turnId: 'next', usage: wrote(60500) }))
+      expect(paid(w.logs).length).toBe(1)
+    })
+
+    test(`${autoWarm}: a cold write is reported though a compaction lands while the turn's end waits beneath`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const live = { tokens: 200500 }
+      const release = latch()
+      const w = world(on, [], { live, steps: [wrote(200000)], endGate: async turnId => { if (turnId === 'now') await release.wait } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', 'off'))
+      await clock.advance(3 * HOUR)
+      await respond($, 'now', 0, 5)
+      const ending = $.turn.complete(turn({ turnId: 'now', usage: wrote(200000) }))
+      await clock.advance(0)
+      await compact($)
+      live.tokens = 60000
+      release.open()
+      await ending
+      expect(paid(w.logs).length).toBe(1)
+      expect(paid(w.logs)[0]).toMatch(/^cold write of 200k tokens paid \(\$4\.00\)\./)
+    })
+
+    test(`${autoWarm}: a compaction while a response is out leaves no record of what that response cached`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const release = latch()
+      world(on, [], { store, steps: [usage()], stepGate: () => release.wait })
+      await $.session.start(session)
+      const step = respond($, 'now')
+      await clock.advance(0)
+      await compact($)
+      release.open()
+      await step
+      await $.turn.complete(turn({ turnId: 'now' }))
+      await clock.advance(0)
+      expect(store.has('built:S1')).toBe(false)
+    })
+  }
+
+  test('on: a turn whose end waits while a later one ends is scored against the context it began with', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200500 }
+    const release = latch()
+    const w = world(on, [], { live, steps: [wrote(201000), usage({ cache_read_input_tokens: 201000 })], endGate: async turnId => { if (turnId === 'older') await release.wait } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await respond($, 'older', 0, 5)
+    const older = $.turn.complete(turn({ turnId: 'older', usage: wrote(201000) }))
+    await clock.advance(0)
+    await respond($, 'later', 0, 7)
+    live.tokens = 900000
+    await $.turn.complete(turn({ turnId: 'later', usage: usage({ cache_read_input_tokens: 201000 }) }))
+    release.open()
+    await older
+    expect(paid(w.logs).length).toBe(1)
+    expect(paid(w.logs)[0]).toMatch(/^cold write of 20[01]k tokens paid/)
+  })
+
+  test('on: a subagent that ends inside the turn leaves the turn its off', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm, warm, warm], { steps: [wrote(200000)] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await respond($, 'now', 0, 5)
+    await $.command.run(run('keepwarm', 'off'))
+    await $.turn.complete(turn({ turnId: 'sub', agentId: 'a1' }))
+    await $.turn.complete(turn({ turnId: 'now', usage: wrote(200000) }))
+    expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00).'])
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
 })
 
 describe('what an older event\'s always leaves alone: a /keepwarm typed since', () => {

@@ -16,9 +16,10 @@ const MAX_WINDOW_MS = 168 * 60 * 60 * 1000
 const BIG_TOKENS = 50000
 /**
  * The most pings smart keepwarm gives one window, whatever its budget would pay for: 19 hold a cache for 16h15m, past a
- * night away. A break has one window unless a /keepwarm typed during it opens another, which counts its own. On recorded breaks nearly every return came by then and the few later ones came days later, so a longer
- * window cost more in sessions nobody came back to than it saved. A model whose rewrite costs 80 pings (Fable, Mythos)
- * could pay for 39 and gains nothing from the second 20.
+ * night away. A break has one window unless a /keepwarm typed during it opens another, which counts its own. On recorded
+ * breaks nearly every return came by then and the few later ones came days later, so a longer window cost more in
+ * sessions nobody came back to than it saved. A model whose rewrite costs 80 pings (Fable, Mythos) could pay for 39 and
+ * gains nothing from the second 20.
  */
 const SMART_MAX_PINGS = 19
 /** A warm ping reads the prefix and writes only its own message: a write of this share of the read or more means the prefix broke. */
@@ -2467,12 +2468,13 @@ export const register: Register = (on, options) => {
     // these receipts, find them cleared, or lose its own to this turn.
     const writes = e.agentId ? null : s.stepWrites
     const sentCold = !e.agentId && s.coldWritePending
-    const turnCtx = e.agentId ? null : s.turnCtx
+    // The context this turn began with. `s.ctx` too is another's once anything waits: a compaction empties it.
+    const { compacted, compactions } = s
+    const prevContext = compacted ? s.preCompactCtx : s.turnCtx ?? s.ctx
     const sent = !e.agentId && s.sent?.turnId === e.turnId ? s.sent : null
     // An off at any point in this turn wins over every window the turn would open; a host that raised no
     // step falls back to the count at completion.
     const offs = (e.agentId ? null : s.turnOffs) ?? s.offs
-    const { compacted, compactions, preCompactCtx } = s
     if (!e.agentId) {
       s.stepWrites = null
       s.turnCtx = null
@@ -2509,9 +2511,9 @@ export const register: Register = (on, options) => {
     }
     const responded = Boolean(e.usage) || (!e.isAborted && e.reason !== 'error')
     if (responded) s.lastResponseAt = now
-    const prevContext = compacted ? preCompactCtx : turnCtx ?? s.ctx
-    // A compaction since this turn ended is the next turn's to answer: its summary write is no cold write.
-    if (s.compactions === compactions && (s.prefixReady || e.usage || (!e.isAborted && e.reason !== 'error'))) {
+    // A compaction since the request behind this turn's last answer went out, or since the turn ended where none is on
+    // record, is the next turn's to answer: until then no ping goes out, and its summary write is no cold write.
+    if (s.compactions === (sent?.compactions ?? compactions) && (s.prefixReady || e.usage || (!e.isAborted && e.reason !== 'error'))) {
       s.compacted = false
       s.prefixReady = false
       s.preCompactCtx = 0
