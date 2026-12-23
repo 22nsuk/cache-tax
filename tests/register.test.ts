@@ -48,7 +48,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; endGate?: (turnId: string) => Promise<void>; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -103,7 +103,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   const registered: string[] = []
   on('command.register', ($, e) => { registered.push(e.name); hints[e.name] = `${e.argumentHint} ${e.description}`; return { value: { command: e.name } } })
   on('command.list', () => ({ value: (opts.commands ?? []).map(name => ({ name, description: '', source: 'plugin' as const })) }))
-  on('turn.complete', ($, e) => ({ text: e.answer }))
+  on('turn.complete', async ($, e) => { await opts.endGate?.(e.turnId); return { text: e.answer } })
   on('turn.step', async function* ($, e) {
     const u = opts.steps?.shift() ?? null
     await opts.stepGate?.()
@@ -6534,6 +6534,95 @@ describe('a pause stored under smart, while Auto keepwarm is set to something el
   }
 })
 
+describe('a pause stored under smart, beside a window another Auto keepwarm left', () => {
+  // Paused under smart, then run under on, which reads no pause and opened a window; the option is smart again.
+  const NOW = START + 100 * HOUR
+  const smart = { options: { autoWarm: 'smart' } }
+  const reads = (n: number): ForkAnswer[] => Array.from({ length: n }, () => ({ read: 200000, write: 0 }))
+  const stored = (pingAgo?: number) => new Map<string, unknown>([
+    ['deadline:S1', NOW + 6 * HOUR], ['paused:S1', true],
+    ...(pingAgo === undefined ? [] : [['warm:S1', { at: NOW - pingAgo, responseAt: NOW - 2 * HOUR, model: 'claude-fable-5-1', build: '1.2.3@test-build' }]] as [string, unknown][]),
+  ])
+  const status = async ($: Engine) => (await $.command.run(run('keepwarm', 'status'))).text ?? ''
+  const card = async ($: Engine) => (await $.command.run(run('cache-tax', ''))).text ?? ''
+  const orders = {
+    'session.start first': async ($: Engine, ago: number) => { await $.session.start(session); await resume($, ago) },
+    'the classic resume first': async ($: Engine, ago: number) => { await resume($, ago); await $.session.start(session) },
+  }
+  const resume = ($: Engine, ago: number) => $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: ago / 1000, context_tokens: 200000, prompt_cache_likely_expired: ago > HOUR, estimated_cache_write_usd: 4 })
+
+  for (const [order, begin] of Object.entries(orders)) {
+    test(`${order}: the window is not restored, and /keepwarm opens one of its own`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: NOW })
+      const store = stored()
+      const w = world(on, reads(30), { store })
+      await begin($, 10 * MIN)
+      expect(await status($)).toMatch(/^keepwarm is off\nSmart: paused in this session/)
+      await clock.advance(40 * MIN)
+      expect(w.forks.length).toBe(0)
+      // The cache has ten minutes left, so the first ping is due at once and the window is counted from the response.
+      expect((await $.command.run(run('keepwarm', ''))).text).toMatch(/^keepwarm 15h25m left/)
+      expect(store.has('paused:S1')).toBe(false)
+      await clock.advance(30 * HOUR)
+      expect(w.forks.length).toBe(19)
+    })
+
+    for (const [name, pingAgo] of [['no ping on record', undefined], ['a last ping 80 minutes ago', 80 * MIN]] as const) {
+      test(`${order}: a cold resume with ${name} gets the plain line, which promises no pings`, smart, async ($, on) => {
+        const clock = mock.clock(on, { now: NOW })
+        const w = world(on, reads(9), { store: stored(pingAgo) })
+        await begin($, 2 * HOUR)
+        expect(w.logs).toEqual(['resuming cold. The first message re-writes 200,000 tokens, about $4.00. /clear and paste a summary if you only need the conclusions.'])
+        expect(await status($)).toMatch(/^keepwarm is off\n/)
+        await clock.advance(5 * HOUR)
+        expect(w.forks.length).toBe(0)
+      })
+    }
+
+    test(`${order}: a ping ten minutes before the restart still answers for the cache`, smart, async ($, on) => {
+      const clock = mock.clock(on, { now: NOW })
+      const store = stored(10 * MIN)
+      const w = world(on, reads(9), { store })
+      await begin($, 2 * HOUR)
+      expect(w.logs).toEqual([])
+      expect(await card($)).toMatch(/^State: warm, 50m left/m)
+      expect([...store.keys()].sort()).toEqual(['deadline:S1', 'paused:S1', 'warm:S1'])
+      expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+      await $.turn.complete(turn())
+      await clock.advance(5 * HOUR)
+      expect(w.forks.length).toBe(0)
+    })
+
+    test(`${order}: under on the pause is not read, and the window is restored`, { options: { autoWarm: 'on' } }, async ($, on) => {
+      const clock = mock.clock(on, { now: NOW })
+      const w = world(on, reads(9), { store: stored() })
+      await begin($, 10 * MIN)
+      await clock.advance(3 * HOUR)
+      expect(w.forks.length).toBe(3)
+    })
+  }
+
+  // Two processes over one store, in order.
+  const handed = new Map<string, unknown>([['paused:S1', true], ['always', 24 * HOUR]])
+
+  test('under on, always opens a 24-hour window beside the pause', { options: { autoWarm: 'on' } }, async ($, on) => {
+    mock.clock(on, { now: NOW })
+    world(on, [], { store: handed })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(handed.get('deadline:S1')).toBe(NOW + 24 * HOUR)
+    expect(handed.get('paused:S1')).toBe(true)
+  })
+
+  test('and back under smart that window sends nothing', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW + 10 * MIN })
+    const w = world(on, reads(40), { store: handed })
+    await orders['session.start first']($, 10 * MIN)
+    await clock.advance(30 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+})
+
 describe('smart Auto keepwarm', () => {
   // 200,502 tokens on Fable 5.1: a $4.01 rewrite and a $0.05 read. The default Ping floor of 2 makes a $2.01 budget, which
   // would pay for 39 pings; no break gets more than 19: a window of 19 periods and half of one more, 16h15m.
@@ -7066,7 +7155,7 @@ describe('smart Auto keepwarm', () => {
   }
 
   for (const [name, value] of [['six hours', true], ['24 hours', 24 * HOUR]] as const) {
-    test(`an always of ${name} stored under another Auto keepwarm is not read: smart sizes the window, and only an off takes it off the store`, { plugins: [peek], ...smart }, async ($, on) => {
+    test(`an always of ${name} stored under another Auto keepwarm is not read: smart sizes the window, and an off leaves it in the store`, { plugins: [peek], ...smart }, async ($, on) => {
       const clock = mock.clock(on, { now: START })
       const store = new Map<string, unknown>([['always', value]])
       const read: string[] = []
@@ -7081,7 +7170,59 @@ describe('smart Auto keepwarm', () => {
       expect(read).not.toContain('always')
       expect(store.get('always')).toBe(value)
       expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off; smart keepwarm waits for your next /keepwarm in this session')
-      expect([...store.keys()]).toEqual(['paused:S1'])
+      // The switch is shared: a session under on or off still goes by it.
+      expect(store.get('always')).toBe(value)
+      expect([...store.keys()].sort()).toEqual(['always', 'paused:S1'])
+    })
+  }
+
+  test('a send that re-wrote nothing and whose turn closes the window is not told that the window stands', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200502 }
+    // The first ping's receipt leaves no room for a second, so the cache goes cold inside the open window.
+    const w = world(on, [{ read: 200000, write: 0, out: 80000 }], { live })
+    answering(on, 'Send anyway ($4.01)')
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    live.tokens = 30000
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 30000, cache_creation_input_tokens: 0 }) }))
+    expect(w.logs.slice(-2)).toEqual([
+      'No cold rewrite was detected in the reported usage.',
+      'smart keepwarm closed its window after this turn: waits for a context of 50,000 tokens; below that a rewrite costs little.',
+    ])
+  })
+
+  test('an off and then /keepwarm while a turn\'s end reads usage: the window /keepwarm opened stands', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    const w = world(on, warms(40), { usageGate: async () => { if (hold) { hold = false; entered.open(); await release.wait } } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    hold = true
+    const ending = $.turn.complete(turn())
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    expect((await $.command.run(run('keepwarm', ''))).text).toMatch(/^keepwarm 16h15m left/)
+    release.open()
+    await ending
+    expect(w.status.at(-1)).toMatch(/^keepwarm 16h15m left/)
+    await clock.advance(30 * HOUR)
+    expect(w.forks.length).toBe(19)
+  })
+
+  for (const autoWarm of ['on', 'off'] as const) {
+    test(`a window smart left is restored under ${autoWarm} and runs to its deadline`, { options: { autoWarm } }, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, warms(9), { store: new Map<string, unknown>([['deadline:S1', START + 4 * HOUR]]) })
+      await $.session.start(session)
+      await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 600, context_tokens: 200502 })
+      expect(w.status.at(-1)).toMatch(/^keepwarm 4h00m left · ping in 40m/)
+      await clock.advance(10 * HOUR)
+      expect(w.forks.length).toBe(4)
     })
   }
 
@@ -7752,6 +7893,28 @@ describe('a turn that stands after it changed the cache', () => {
   }
 })
 
+describe('a turn that stands after a compaction', () => {
+  const smart = { options: { autoWarm: 'smart' } }
+
+  test('its first response opens a window again where the old one ended while it was out', smart, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const release = latch()
+    const w = world(on, Array.from({ length: 40 }, () => ({ read: 60000, write: 0 })), { steps: [usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 60000 })], stepGate: () => release.wait })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(16 * HOUR + 14 * MIN)
+    const before = w.forks.length
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    const step = (async () => { for await (const c of $.turn.step({ turnId: 'now', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c })()
+    await clock.advance(2 * MIN)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off\n/)
+    release.open()
+    await step
+    await clock.advance(5 * HOUR)
+    expect(w.forks.length - before).toBe(6)
+  })
+})
+
 describe('what an older turn\'s end leaves alone', () => {
   const gate = () => { let open = () => {}; const wait = new Promise<void>(done => { open = done }); return { wait, open } }
 
@@ -7775,6 +7938,248 @@ describe('what an older turn\'s end leaves alone', () => {
     await older
     await clock.advance(0)
     expect(store.get('built:S1')).toEqual(record)
+  })
+
+  // Another plugin's turn.complete can take seconds beneath the mod: `held` keeps the end of the turn called older there.
+  const held = () => { const release = latch(); return { release, endGate: async (turnId: string) => { if (turnId === 'older') await release.wait } } }
+  const respond = async ($: Engine, turnId: string, messageCount = 1) => { for await (const c of $.turn.step({ turnId, index: 0, model: 'claude-fable-5-1', messageCount })) void c }
+  const compact = ($: Engine) => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  const read = (tokens: number) => usage({ cache_read_input_tokens: tokens, cache_creation_input_tokens: 0 })
+  const wrote = (tokens: number) => usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: tokens })
+
+  for (const autoWarm of ['smart', 'on'] as const) {
+    const under = { options: { autoWarm } }
+
+    for (const order of ['before that end is raised', 'while that end waits beneath', 'and that end brings no usage'] as const) {
+      test(`${autoWarm}: the record of a later request answered ${order}`, under, async ($, on) => {
+        const clock = mock.clock(on, { now: START })
+        const store = new Map<string, unknown>()
+        const { release, endGate } = held()
+        world(on, [], { store, steps: [read(100000), read(120000)], endGate })
+        await $.session.start(session)
+        await respond($, 'older')
+        const end = () => $.turn.complete(turn(order === 'and that end brings no usage'
+          ? { turnId: 'older', usage: undefined, isAborted: true, reason: 'aborted' } : { turnId: 'older', usage: read(100000) }))
+        let older = order === 'while that end waits beneath' ? end() : null
+        await clock.advance(2 * MIN)
+        await respond($, 'later', 3)
+        older ??= end()
+        release.open()
+        await older
+        await clock.advance(5 * MIN)
+        await $.turn.complete(turn({ turnId: 'later', usage: read(120000), durationMs: 5 * MIN }))
+        await clock.advance(0)
+        expect(store.get('built:S1')).toEqual({ at: START + 2 * MIN, responseAt: START + 7 * MIN, cached: 120000, build: '1.2.3@test-build' })
+      })
+    }
+
+    test(`${autoWarm}: a compaction while that end waits beneath, whose summary write is no cold write`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const live = { tokens: 200500 }
+      const { release, endGate } = held()
+      const w = world(on, [], { store, live, steps: [usage(), wrote(30000)], endGate })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(MIN)
+      await respond($, 'older')
+      const older = $.turn.complete(turn({ turnId: 'older' }))
+      await clock.advance(0)
+      await compact($)
+      live.tokens = 30000
+      release.open()
+      await older
+      await clock.advance(0)
+      // What the older request cached was summarized away, so no record of it comes back.
+      expect(store.has('built:S1')).toBe(false)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: reset by compaction, waiting for the first turn$/m)
+      await respond($, 'later')
+      await $.turn.complete(turn({ turnId: 'later', usage: wrote(30000) }))
+      expect(w.logs.filter(line => /cold write/.test(line))).toEqual([])
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^Session: 0 cold writes paid/m)
+    })
+
+    test(`${autoWarm}: a compaction between the last response and the turn's end leaves no record of the old prefix`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      world(on, [], { store, steps: [usage()] })
+      await $.session.start(session)
+      await respond($, 'now')
+      await compact($)
+      await $.turn.complete(turn({ turnId: 'now', isAborted: true, reason: 'aborted' }))
+      await clock.advance(0)
+      expect(store.has('built:S1')).toBe(false)
+    })
+
+    test(`${autoWarm}: an off typed in that turn, when the next request goes out while its end waits beneath`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const { release, endGate } = held()
+      const w = world(on, [], { steps: [wrote(200000), usage()], endGate })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await respond($, 'older')
+      await $.command.run(run('keepwarm', 'off'))
+      const older = $.turn.complete(turn({ turnId: 'older', usage: wrote(200000) }))
+      await clock.advance(0)
+      await respond($, 'later', 3)
+      release.open()
+      await older
+      expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($4.00).')
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off/)
+      await clock.advance(3 * HOUR)
+      expect(w.forks.length).toBe(0)
+    })
+
+    test(`${autoWarm}: an off typed in the later turn`, under, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const { release, endGate } = held()
+      const w = world(on, [], { steps: [usage(), wrote(200000)], endGate })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await respond($, 'older')
+      const older = $.turn.complete(turn({ turnId: 'older' }))
+      await clock.advance(0)
+      await respond($, 'later', 3)
+      release.open()
+      await older
+      await $.command.run(run('keepwarm', 'off'))
+      await $.turn.complete(turn({ turnId: 'later', usage: wrote(200000) }))
+      expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($4.00).')
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm is off/)
+    })
+  }
+})
+
+describe('what an older event\'s always leaves alone: a /keepwarm typed since', () => {
+  const status = async ($: Engine) => (await $.command.run(run('keepwarm', 'status'))).text
+  // What stands after it, and the period stored beside it.
+  const typed = [['2h', /^keepwarm 2h00m left/, undefined], ['90m every 30m', /^keepwarm 1h30m left · ping in 30m/, 30 * MIN], ['always 24h', /^keepwarm 24h00m left/, undefined], ['off', /^keepwarm is off$/, undefined]] as const
+
+  for (const autoWarm of ['on', 'off'] as const) for (const [words, stands, every] of typed) {
+    test(`${autoWarm}: /keepwarm ${words} while a turn's end reads always, until the next turn ends`, { options: { autoWarm } }, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', true]])
+      const entered = latch(), release = latch()
+      let hold = false
+      world(on, [], { store, storeGate: async (op, key) => { if (hold && op === 'get' && key === 'always') { hold = false; entered.open(); await release.wait } } })
+      await $.session.start(session)
+      hold = true
+      const ending = $.turn.complete(turn())
+      await entered.wait
+      await $.command.run(run('keepwarm', words))
+      release.open()
+      await ending
+      expect(await status($)).toMatch(stands)
+      expect(store.get('every:S1')).toBe(every)
+      await $.turn.complete(turn())
+      expect(await status($)).toMatch(words === 'off' ? /^keepwarm is off$/ : words === 'always 24h' ? /^keepwarm 24h00m left/ : /^keepwarm 6h00m left · ping in 50m/)
+      expect(store.has('every:S1')).toBe(false)
+    })
+
+    test(`${autoWarm}: /keepwarm ${words} while the conversation after a /clear is seated`, { options: { autoWarm } }, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', true]])
+      const entered = latch(), release = latch()
+      let hold = false, sid = 'S1'
+      world(on, [], { store, sid: () => sid, usageGate: async () => { if (hold) { hold = false; entered.open(); await release.wait } } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      hold = true
+      const seating = $.classic.SessionStart({ session_id: 'S2', source: 'clear' })
+      await entered.wait
+      await $.command.run(run('keepwarm', words))
+      release.open()
+      await seating
+      expect(await status($)).toMatch(words === '90m every 30m' ? /^keepwarm 1h30m left/ : stands)
+      expect(store.get('every:S2')).toBe(every)
+    })
+  }
+
+  test('one typed inside the turn is renewed over at that turn\'s end', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { store: new Map<string, unknown>([['always', true]]), steps: [usage()] })
+    await $.session.start(session)
+    for await (const c of $.turn.step({ turnId: 'now', index: 0, model: 'claude-fable-5-1', messageCount: 1 })) void c
+    await $.command.run(run('keepwarm', '2h'))
+    await $.turn.complete(turn({ turnId: 'now' }))
+    expect(await status($)).toMatch(/^keepwarm 6h00m left/)
+  })
+})
+
+describe('smart keepwarm in the guard\'s words, where a send opens no window', () => {
+  const fiveMin: PromptCacheFixture = { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }
+  const lasts = 'this cache lasts 5m, and a ping every 50m cannot hold it'
+  const pays = 'not even one ping costs less than the rewrite it avoids'
+  const cases: Array<{ name: string; cache?: PromptCacheFixture; model?: string; pingFloor?: number; off?: boolean; question: string; note: string }> = [
+    { name: 'a five-minute cache', cache: fiveMin, question: `no pings, since ${lasts}`, note: `keepwarm sends no pings: ${lasts}` },
+    { name: 'a five-minute cache, after an off', cache: fiveMin, off: true, question: `no pings, since ${lasts}`, note: `keepwarm sends no pings: ${lasts}` },
+    { name: 'a five-minute cache and no price row', cache: fiveMin, model: 'claude-unknown-9', question: `no pings, since ${lasts}`, note: `keepwarm sends no pings: ${lasts}` },
+    { name: 'no ping that pays', pingFloor: 1000, question: `smart opens no window: ${pays}`, note: `smart keepwarm opens no window: ${pays}` },
+    { name: 'no ping that pays, after an off', pingFloor: 1000, off: true, question: `smart opens no window: ${pays}`, note: `smart keepwarm opens no window: ${pays}` },
+    { name: 'an off that /keepwarm would take back', off: true, question: 'stays off (/keepwarm to arm it)', note: 'keepwarm stays off (/keepwarm to arm it)' },
+  ]
+
+  for (const { name, cache, model = 'claude-fable-5-1', pingFloor, off, question, note } of cases) {
+    const under = { options: { autoWarm: 'smart', ...(pingFloor === undefined ? {} : { pingFloor }) } }
+    const coldAfterATurn = ($: Engine, on: On) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array.from({ length: 20 }, () => warm), { model, promptCache: cache })
+      return { w, reach: async () => {
+        await $.session.start(session)
+        await $.turn.complete(turn({ usage: usage({ model }) }))
+        if (off) await $.command.run(run('keepwarm', 'off'))
+        await clock.advance(20 * HOUR)
+      } }
+    }
+
+    test(`${name}: the question`, under, async ($, on) => {
+      const { reach } = coldAfterATurn($, on)
+      const asked = answering(on, "Don't send")
+      await reach()
+      await $.prompt.submit(prompt('hi'))
+      expect(asked[0]!.question).toContain(`\nKeepwarm: ${question}.\n`)
+    })
+
+    test(`${name}: the refusal`, under, async ($, on) => {
+      const { w, reach } = coldAfterATurn($, on)
+      await reach()
+      expect((await $.prompt.submit(prompt('hi'))).drop).toContain(` Send it again to pay it, and ${note}. Or /clear`)
+      expect(w.entered).toEqual([])
+    })
+
+    test(`${name}: the warn line`, under, async ($, on) => {
+      const { w, reach } = coldAfterATurn($, on)
+      await reach()
+      await $.command.run(run('cache-tax', 'guard warn'))
+      await $.prompt.submit(prompt('hi'))
+      expect(w.logs.at(-1)).toContain(` Sending anyway; ${note}.`)
+    })
+  }
+
+  for (const off of [false, true]) test(`guard test under 50,000 tokens${off ? ', after an off' : ''}`, { options: { autoWarm: 'smart' } }, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { live: { tokens: 30000 } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 29498 }) }))
+    if (off) await $.command.run(run('keepwarm', 'off'))
+    await $.command.run(run('cache-tax', 'guard test'))
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]!.question).toContain('\nKeepwarm: smart opens no window: waits for a context of 50,000 tokens; below that a rewrite costs little.\n')
+  })
+
+  test('off keeps its own words on a five-minute cache', { options: { autoWarm: 'off' } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { promptCache: fiveMin })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(HOUR)
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]!.question).toContain('\nKeepwarm: stays off (/keepwarm to arm it).\n')
   })
 })
 
